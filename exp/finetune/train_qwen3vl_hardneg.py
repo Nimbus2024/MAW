@@ -64,10 +64,13 @@ def parse_args():
     parser.add_argument("--deepspeed", default="")
     parser.add_argument("--resume", default="")
     parser.add_argument("--hard_neg_k", type=int, default=4)
-    parser.add_argument("--loss_mode", choices=("margin", "listwise"), default="margin")
+    parser.add_argument("--loss_mode", choices=("margin", "listwise", "dpo"), default="margin")
     parser.add_argument("--margin", type=float, default=0.5)
     parser.add_argument("--temperature", type=float, default=0.1)
     parser.add_argument("--neg_weight", type=float, default=0.5)
+    parser.add_argument("--beta", type=float, default=0.1)
+    parser.add_argument("--ce_weight", type=float, default=0.1)
+    parser.add_argument("--ref_adapter", default="")
     parser.add_argument("--exclude_keys", default="Name,Description")
     parser.add_argument("--save_mode", choices=("merged", "adapter"), default="merged")
     return parser.parse_args()
@@ -81,6 +84,8 @@ class HardNegativeTrainer(Trainer):
         margin: float = 0.5,
         temperature: float = 0.1,
         neg_weight: float = 0.5,
+        beta: float = 0.1,
+        ce_weight: float = 0.1,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -88,12 +93,11 @@ class HardNegativeTrainer(Trainer):
         self.margin = margin
         self.temperature = temperature
         self.neg_weight = neg_weight
+        self.beta = beta
+        self.ce_weight = ce_weight
 
-    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
-        counts = inputs.pop("candidate_counts").tolist()
-        labels = inputs.pop("labels")
-        outputs = model(**inputs)
-        logits = outputs.logits
+    @staticmethod
+    def _candidate_scores(logits, labels):
         shift_logits = logits[:, :-1, :]
         shift_labels = labels[:, 1:]
         mask = shift_labels.ne(-100)
@@ -102,21 +106,53 @@ class HardNegativeTrainer(Trainer):
         log_z = torch.logsumexp(shift_logits, dim=-1)
         token_logp = (target_logits - log_z).float()
         token_counts = mask.sum(-1).clamp(min=1)
-        scores = (token_logp * mask).sum(-1) / token_counts
+        return (token_logp * mask).sum(-1) / token_counts
+
+    def _reference_scores(self, model, inputs, labels):
+        model.set_adapter("ref")
+        try:
+            with torch.no_grad():
+                outputs = model(**inputs)
+            return self._candidate_scores(outputs.logits, labels)
+        finally:
+            model.set_adapter("default")
+
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+        counts = inputs.pop("candidate_counts").tolist()
+        labels = inputs.pop("labels")
+        outputs = model(**inputs)
+        scores = self._candidate_scores(outputs.logits, labels)
         losses = []
-        for group in torch.split(scores, counts):
-            positive = group[0]
-            negatives = group[1:]
-            ce = -positive
-            if self.loss_mode == "listwise":
-                logits = group / self.temperature
-                target = torch.zeros(1, dtype=torch.long, device=group.device)
-                contrast = torch.nn.functional.cross_entropy(logits.unsqueeze(0), target)
-            elif negatives.numel():
-                contrast = torch.relu(self.margin - (positive - negatives)).mean()
-            else:
-                contrast = positive.new_zeros(())
-            losses.append(ce + self.neg_weight * contrast)
+        if self.loss_mode == "dpo":
+            ref_scores = self._reference_scores(model, inputs, labels)
+            policy_groups = torch.split(scores, counts)
+            ref_groups = torch.split(ref_scores, counts)
+            for policy_group, ref_group in zip(policy_groups, ref_groups):
+                positive = policy_group[0]
+                negatives = policy_group[1:]
+                ce = -positive
+                if negatives.numel():
+                    delta = (positive - negatives) - (ref_group[0] - ref_group[1:])
+                    preference = -torch.nn.functional.logsigmoid(self.beta * delta).mean()
+                else:
+                    preference = positive.new_zeros(())
+                losses.append(preference + self.ce_weight * ce)
+        else:
+            for group in torch.split(scores, counts):
+                positive = group[0]
+                negatives = group[1:]
+                ce = -positive
+                if self.loss_mode == "listwise":
+                    candidate_logits = group / self.temperature
+                    target = torch.zeros(1, dtype=torch.long, device=group.device)
+                    contrast = torch.nn.functional.cross_entropy(
+                        candidate_logits.unsqueeze(0), target
+                    )
+                elif negatives.numel():
+                    contrast = torch.relu(self.margin - (positive - negatives)).mean()
+                else:
+                    contrast = positive.new_zeros(())
+                losses.append(ce + self.neg_weight * contrast)
         loss = torch.stack(losses).mean()
         return (loss, outputs) if return_outputs else loss
 
@@ -142,6 +178,13 @@ def main():
         raise ValueError("no hard-negative samples were constructed")
 
     model, used_unsloth = load_model(args.model_id, args)
+    if args.loss_mode == "dpo":
+        if not args.ref_adapter:
+            raise ValueError("--ref_adapter is required for --loss_mode dpo")
+        if not hasattr(model, "load_adapter"):
+            raise ValueError("dpo requires a PeftModel policy")
+        model.load_adapter(args.ref_adapter, adapter_name="ref", is_trainable=False)
+        model.set_adapter("default")
     data_collator = HardNegativeCollator(processor.tokenizer, include_position_ids=True)
 
     checkpoint_dir = args.checkpoint_dir or os.path.join(args.output_dir, "checkpoints")
@@ -187,6 +230,8 @@ def main():
         margin=args.margin,
         temperature=args.temperature,
         neg_weight=args.neg_weight,
+        beta=args.beta,
+        ce_weight=args.ce_weight,
     )
     trainer.train(resume_from_checkpoint=args.resume or None)
 
