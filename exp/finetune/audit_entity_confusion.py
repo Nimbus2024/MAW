@@ -21,6 +21,7 @@ def load_lookup(parquet_path):
     qa_by_id = {}
     profile_answers = {}
     answers_by_key = {}
+    seen_answers = {}
     for _, row in df.iterrows():
         pid = str(row.get("ID"))
         qa_by_id[pid] = {}
@@ -38,6 +39,11 @@ def load_lookup(parquet_path):
                 answer = str(answers.get(key, ""))
                 qa_by_id[pid][str(question)] = (key, answer)
                 profile_answers[pid].setdefault(key, answer)
+                marker = (pid, normalize(answer))
+                key_seen = seen_answers.setdefault(key, set())
+                if marker in key_seen:
+                    continue
+                key_seen.add(marker)
                 answers_by_key.setdefault(key, []).append((pid, answer))
     return qa_by_id, profile_answers, answers_by_key
 

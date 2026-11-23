@@ -12,6 +12,7 @@ STAGE_ROOT="${STAGE_ROOT:-${CODE_ROOT}/../qwen3vl_stage}"
 MODEL_DIR="${MODEL_DIR:-${CODE_ROOT}/../dependencies/models}"
 DATA_DIR="${DATA_DIR:-${CODE_ROOT}/../dependencies/data/UMU-bench}"
 RUN_NAME="${RUN_NAME:-qwen3_vl_hardneg_margin_from_a4}"
+SAVE_MODE="${SAVE_MODE:-adapter}"
 MODEL_ID="${MODEL_ID:-${MODEL_DIR}/Qwen3-VL-8B-Instruct}"
 PARQUET="${PARQUET:-${DATA_DIR}/full_data/train-00000-of-00001.parquet}"
 INIT_ADAPTER="${INIT_ADAPTER:-${STAGE_ROOT}/qwen3_vl_smu_ft_mmum_ep2_ds_b8/20261112_021902/checkpoints/checkpoint-3000}"
@@ -58,7 +59,8 @@ CMD=("${PYTHON}" -m exp.finetune.train_qwen3vl_hardneg \
   --output_dir "${FINAL_DIR}" \
   --checkpoint_dir "${CKPT_DIR}" \
   --logging_dir "${LOG_DIR}/tensorboard" \
-  --init_adapter "${INIT_ADAPTER}")
+  --init_adapter "${INIT_ADAPTER}" \
+  --save_mode "${SAVE_MODE}")
 if ((${#EXTRA[@]})); then
   CMD+=("${EXTRA[@]}")
 fi

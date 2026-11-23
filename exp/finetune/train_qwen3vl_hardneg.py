@@ -67,6 +67,7 @@ def parse_args():
     parser.add_argument("--margin", type=float, default=0.5)
     parser.add_argument("--neg_weight", type=float, default=0.5)
     parser.add_argument("--exclude_keys", default="Name,Description")
+    parser.add_argument("--save_mode", choices=("merged", "adapter"), default="merged")
     return parser.parse_args()
 
 
@@ -193,9 +194,15 @@ def main():
         print(json.dumps(benchmark, ensure_ascii=False, indent=2))
         return
 
-    trainer.save_state()
     unwrapped = trainer.accelerator.unwrap_model(trainer.model)
-    save_merged(unwrapped, processor, args.output_dir, used_unsloth)
+    if args.save_mode == "adapter":
+        os.makedirs(args.output_dir, exist_ok=True)
+        unwrapped.save_pretrained(args.output_dir)
+        print(f"Saved LoRA adapter to {args.output_dir}")
+    else:
+        trainer.save_state()
+        save_merged(unwrapped, processor, args.output_dir, used_unsloth)
+        print(f"Saved merged hard-negative Qwen3-VL model to {args.output_dir}")
 
     with open(os.path.join(args.output_dir, "train_args.json"), "w", encoding="utf-8") as handle:
         json.dump(
@@ -210,7 +217,6 @@ def main():
             indent=2,
             default=str,
         )
-    print(f"Saved hard-negative Qwen3-VL model to {args.output_dir}")
 
 
 if __name__ == "__main__":
