@@ -64,7 +64,9 @@ def parse_args():
     parser.add_argument("--deepspeed", default="")
     parser.add_argument("--resume", default="")
     parser.add_argument("--hard_neg_k", type=int, default=4)
+    parser.add_argument("--loss_mode", choices=("margin", "listwise"), default="margin")
     parser.add_argument("--margin", type=float, default=0.5)
+    parser.add_argument("--temperature", type=float, default=0.1)
     parser.add_argument("--neg_weight", type=float, default=0.5)
     parser.add_argument("--exclude_keys", default="Name,Description")
     parser.add_argument("--save_mode", choices=("merged", "adapter"), default="merged")
@@ -72,9 +74,19 @@ def parse_args():
 
 
 class HardNegativeTrainer(Trainer):
-    def __init__(self, *args, margin: float = 0.5, neg_weight: float = 0.5, **kwargs):
+    def __init__(
+        self,
+        *args,
+        loss_mode: str = "margin",
+        margin: float = 0.5,
+        temperature: float = 0.1,
+        neg_weight: float = 0.5,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
+        self.loss_mode = loss_mode
         self.margin = margin
+        self.temperature = temperature
         self.neg_weight = neg_weight
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
@@ -96,11 +108,15 @@ class HardNegativeTrainer(Trainer):
             positive = group[0]
             negatives = group[1:]
             ce = -positive
-            if negatives.numel():
-                margin = torch.relu(self.margin - (positive - negatives)).mean()
+            if self.loss_mode == "listwise":
+                logits = group / self.temperature
+                target = torch.zeros(1, dtype=torch.long, device=group.device)
+                contrast = torch.nn.functional.cross_entropy(logits.unsqueeze(0), target)
+            elif negatives.numel():
+                contrast = torch.relu(self.margin - (positive - negatives)).mean()
             else:
-                margin = positive.new_zeros(())
-            losses.append(ce + self.neg_weight * margin)
+                contrast = positive.new_zeros(())
+            losses.append(ce + self.neg_weight * contrast)
         loss = torch.stack(losses).mean()
         return (loss, outputs) if return_outputs else loss
 
@@ -167,7 +183,9 @@ def main():
         train_dataset=dataset,
         data_collator=data_collator,
         processing_class=processor.tokenizer,
+        loss_mode=args.loss_mode,
         margin=args.margin,
+        temperature=args.temperature,
         neg_weight=args.neg_weight,
     )
     trainer.train(resume_from_checkpoint=args.resume or None)
