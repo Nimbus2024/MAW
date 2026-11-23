@@ -258,6 +258,9 @@ def main():
         return
 
     unwrapped = trainer.accelerator.unwrap_model(trainer.model)
+    if hasattr(unwrapped, "peft_config") and "ref" in unwrapped.peft_config:
+        unwrapped.delete_adapter("ref")
+        unwrapped.set_adapter("default")
     if args.save_mode == "adapter":
         os.makedirs(args.output_dir, exist_ok=True)
         unwrapped.save_pretrained(args.output_dir)
