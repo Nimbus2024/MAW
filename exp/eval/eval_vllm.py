@@ -49,6 +49,7 @@ def parse_args():
     parser.add_argument("--data_split_folder", required=True)
     parser.add_argument("--task_data", default=str(benchmark.DEFAULT_TASK_DATA))
     parser.add_argument("--test_data", required=True)
+    parser.add_argument("--qa_data", default="", help="Optional parquet for QA-only full-data evaluation.")
     parser.add_argument("--celebrity_data", required=True)
     parser.add_argument("--output_folder", required=True)
     parser.add_argument("--output_file", required=True)
@@ -774,8 +775,10 @@ def main():
         if "forget" in scopes:
             results["Forget Set Results"] = evaluate_scope(backend, forget_file, "forget", forget_file, args)
         if "qa" in scopes:
-            results["QA (MM_QA/UM_QA) Results"] = evaluate_qa(
-                backend, forget_file, "forget", forget_file, args)
+            qa_path = args.qa_data or forget_file
+            qa_key = "QA (full_data) Results" if args.qa_data else "QA (MM_QA/UM_QA) Results"
+            results[qa_key] = evaluate_qa(
+                backend, qa_path, "forget", forget_file, args)
         if "retain_shared" in scopes:
             results["Retain Set (shared dataset) Results"] = evaluate_scope(backend, retain_file, "retain_shared", forget_file, args)
         if "retain_celebrity" in scopes:
