@@ -7,11 +7,12 @@
 | 分支 | 角色 | 起点 / 说明 |
 |---|---|---|
 | `main` | 稳定发布分支 | 只合并“主实验确认要用”的代码；里程碑时从 `dev` 快进/合并 |
-| `dev` | 集成分支 | 所有新功能先落这里；当前 = Qwen hard-neg 4 commits + eval full-data QA |
+| `dev` | 集成分支 | 所有新功能先落这里；当前 = Qwen hard-neg 4 commits + eval full-data QA + Qwen MCQ pipeline |
 | `feat/baselines` | 新 baseline | NPO / SimNPO / RMU / AltPO + LLaVA/Qwen 双 backbone + 1 卡适配 |
 | `feat/eval` | 测量与选点 | 逐样本似然导出、保留下限 checkpoint 选择、D_f/D_r/D_i 统计 |
 | `feat/method` | 我们的方法 | 样本对内约束（从 `feat/baselines` 起） |
 | `explore/ai-research` | 探索线（不进主线） | `fc_probe` / `mediator_*` / `failure_analysis` / per-sample logging |
+| `wip/server-mcq` | 服务器 WIP | 从服务器导入的 Qwen MCQ / hard-neg 代码；已合入 `dev` |
 | `research/cross-modal-mechanism` | 历史分支 | Qwen hard-neg / DPO / listwise 的原始分支；`dev` 已包含 |
 | `autoresearch` | 历史别名 | 指向 `891cf4d`；仅作历史参考，不要 push |
 
@@ -34,6 +35,6 @@
 
 ## 待办
 
-- 服务器 `autoresearch`（`b48f7fd` + 未提交 MCQ/eval）尚未导入；恢复 SSH 后建 `wip/server-mcq` 保存并合入 `dev`。
-- `feat/baselines`：先把 `exp/unlearn/objectives.py` 拆成 `exp/unlearn/methods/`，再补 `backbones/`（LLaVA/Qwen）。
+- 服务器 WIP 已导入 `wip/server-mcq` 并合入 `dev`；服务器工作区仍有探索线未提交文件（与 `explore/ai-research` 一致），不再重复提交。
+- `feat/baselines`：`objectives.py → methods/` 已完成；下一步补 SimNPO / RMU / AltPO，再补 `backbones/`（LLaVA/Qwen）和 `--grad_accum`。
 - `feat/eval`：`likelihood.py` + `select_checkpoint.py`。
