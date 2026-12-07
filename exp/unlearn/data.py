@@ -4,6 +4,7 @@
   `batch_l` = 原答案(forget)，`batch_w` = 拒绝回答(idk)。**w 是否被前向由 objective/控制器决定。**
 - retain: `PairedDataset` + `collate_plain`，每 epoch 抽与 forget 等量的子集。
 """
+import json
 import os
 
 import pandas as pd
@@ -41,6 +42,15 @@ def build_forget_loader(args, processor):
     idk_list = load_idk()
     print(f"Loaded {len(idk_list)} IDK responses")
     forget_pairs = build_pairs(df_forget)
+    keep_json = getattr(args, "keep_pairs_json", None)
+    if keep_json:
+        with open(keep_json, encoding="utf-8") as f:
+            spec = json.load(f)
+        drop = {(x["row"], x["key"]) for x in spec["probe_designated"]}
+        before = len(forget_pairs)
+        forget_pairs = [p for p in forget_pairs if (p["row"], p["key"]) not in drop]
+        print(f"keep_pairs_json: {before} -> {len(forget_pairs)} forget pairs "
+              f"(dropped {len(drop)} probes)")
     forget_ds = PairedDataset(forget_pairs, dpo=True, idk_list=idk_list)
     dl_forget = DataLoader(forget_ds, batch_size=args.batch_size, shuffle=True,
                            collate_fn=lambda x: collate_dpo(x, processor, args))

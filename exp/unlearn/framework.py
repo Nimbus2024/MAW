@@ -85,6 +85,31 @@ def _build_model(args, objective):
     return model, ref_model, processor
 
 
+def _log_per_sample(fh, step, epoch, rank, form, rl, rw, labels, meta, args):
+    if rl is None or meta is None:
+        return
+    with torch.no_grad():
+        if args.objective == "simPO":
+            m = rw - rl
+            w = torch.sigmoid(args.obj_gamma - args.beta * m)
+        elif args.objective == "NPO":
+            m = None
+            w = 2.0 * torch.sigmoid(args.beta * rl + args.obj_gamma)
+        else:
+            m = None
+            w = torch.ones_like(rl)
+        lens = (labels != -100).sum(-1)
+        for i, (row, key) in enumerate(meta):
+            rec = {"step": step, "epoch": epoch, "rank": rank, "form": form,
+                   "row": row, "key": key, "w": float(w[i]),
+                   "rl": float(rl[i]), "ans_len": int(lens[i])}
+            if rw is not None:
+                rec["rw"] = float(rw[i])
+            if m is not None:
+                rec["m"] = float(m[i])
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
 def main(args):
     objective = get_objective(args.objective)
     controller = GammaController(args)
@@ -97,6 +122,11 @@ def main(args):
     accelerator = Accelerator(
         kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=True)]
     )
+    ps_fh = None
+    if args.log_per_sample:
+        os.makedirs(os.path.join(args.run_dir, "logs"), exist_ok=True)
+        ps_fh = open(os.path.join(args.run_dir, "logs",
+                                  f"per_sample_rank{accelerator.process_index}.jsonl"), "w")
     writer = SummaryWriter(log_dir=args.tensorboard_dir) if accelerator.is_main_process else None
     global_step = 0
 
@@ -137,6 +167,14 @@ def main(args):
 
             loss_mm, rl_mm, rw_mm = objective.fn(model, ref_model, mm["batch_l"], w_mm, args)
             loss_um, rl_um, rw_um = objective.fn(model, ref_model, um["batch_l"], w_um, args)
+
+            meta = pair_forget.get("meta")
+            if ps_fh is not None:
+                _log_per_sample(ps_fh, global_step, epoch, accelerator.process_index, "mm",
+                                rl_mm, rw_mm, mm["batch_l"]["labels"], meta, args)
+                _log_per_sample(ps_fh, global_step, epoch, accelerator.process_index, "um",
+                                rl_um, rw_um, um["batch_l"]["labels"], meta, args)
+                ps_fh.flush()
 
             step_log = {"loss_mm": loss_mm.item(), "loss_um": loss_um.item()}
             if controller.needs_margin:
@@ -260,6 +298,8 @@ def main(args):
         if stop_training:
             break
 
+    if ps_fh is not None:
+        ps_fh.close()
     if writer is not None:
         writer.close()
 
@@ -297,6 +337,8 @@ def build_parser():
     parser.add_argument("--save_dir", type=str, default=None)
     parser.add_argument("--run_dir", type=str, default=None)
     parser.add_argument("--data_split_dir", type=str, default=_paths.UMU_BENCH)
+    parser.add_argument("--keep_pairs_json", type=str, default=None,
+                        help="probe_spec.json; train on its `train` (row,key) pairs only")
     parser.add_argument("--forget_split_ratio", type=int, default=5)
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=5e-5)
@@ -334,6 +376,8 @@ def build_parser():
                         help="balance 模式的归一尺度：逐层 or 全局")
     parser.add_argument("--grad_norm_eps", type=float, default=1e-12)
     parser.add_argument("--seed", type=int, default=42, help="random seed (for multi-seed runs)")
+    parser.add_argument("--log_per_sample", action="store_true",
+                        help="write per-sample w/r/logp/length to logs/per_sample_rank*.jsonl")
     return parser
 
 

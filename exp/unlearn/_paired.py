@@ -116,6 +116,7 @@ class PairedDataset(Dataset):
             }
         idk = random.choice(self.idk_list)
         return {
+            "row": p["row"], "key": p["key"],
             "mm": {"image": p["image"], "question": p["mm_q"],
                    "answer_plus": p["mm_a"], "answer_0": idk},
             "um": {"question": p["um_q"], "answer_plus": p["um_a"], "answer_0": idk},
@@ -151,7 +152,8 @@ def collate_dpo(batch, processor, args):
     mm_bw, mm_bl = _pair_prompt(mm_w, mm_l, mm_img, processor, args, mm_aw, mm_al)
     um_bw, um_bl = _pair_prompt(um_w, um_l, None, processor, args, um_aw, um_al)
     return {"mm": {"batch_w": mm_bw, "batch_l": mm_bl},
-            "um": {"batch_w": um_bw, "batch_l": um_bl}}
+            "um": {"batch_w": um_bw, "batch_l": um_bl},
+            "meta": [(b["row"], b["key"]) for b in batch]}
 
 
 def _pair_prompt(texts_w, texts_l, images, processor, args, answers_w, answers_l):
