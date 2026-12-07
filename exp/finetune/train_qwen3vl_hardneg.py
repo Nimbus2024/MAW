@@ -13,12 +13,13 @@ if "--no-use_unsloth" not in sys.argv:
         pass
 
 import torch
-from transformers import Trainer, TrainingArguments, set_seed
+from transformers import Qwen3VLForConditionalGeneration, Trainer, TrainingArguments, set_seed
 
 from .. import _paths
 from .qwenvl.collator import HardNegativeCollator
 from .qwenvl.datasets import UmuHardNegativeDataset
 from .train_qwen3vl import load_model, load_processor, resolve_optim, save_merged
+from .qwenvl.runtime import resolve_attn_implementation
 
 
 def parse_args():
@@ -28,7 +29,7 @@ def parse_args():
     parser.add_argument("--output_dir", "--save_dir", dest="output_dir", required=True)
     parser.add_argument("--checkpoint_dir", default="")
     parser.add_argument("--logging_dir", default="")
-    parser.add_argument("--init_adapter", required=True)
+    parser.add_argument("--init_adapter", default="")
     parser.add_argument("--modalities", choices=("mm", "um", "mm_um"), default="mm_um")
     parser.add_argument("--epochs", "--num_epochs", dest="epochs", type=float, default=1.0)
     parser.add_argument("--lr", type=float, default=5e-5)
@@ -72,8 +73,37 @@ def parse_args():
     parser.add_argument("--ce_weight", type=float, default=0.1)
     parser.add_argument("--ref_adapter", default="")
     parser.add_argument("--exclude_keys", default="Name,Description")
+    parser.add_argument("--confusion_map", default="")
+    parser.add_argument("--key_weights", default="")
     parser.add_argument("--save_mode", choices=("merged", "adapter"), default="merged")
+    parser.add_argument("--full_ft", action="store_true")
+    parser.add_argument("--optimizer", default="", help="HF optimizer name, e.g. adafactor")
     return parser.parse_args()
+
+
+def load_full_ft(model_id, args):
+    attn = resolve_attn_implementation(args.attn_implementation)
+    kwargs = {"torch_dtype": torch.bfloat16 if args.bf16 else None, "local_files_only": os.path.isdir(model_id)}
+    try:
+        model = Qwen3VLForConditionalGeneration.from_pretrained(
+            model_id, attn_implementation=attn, **kwargs
+        )
+    except Exception:
+        if attn != "flash_attention_2":
+            raise
+        model = Qwen3VLForConditionalGeneration.from_pretrained(
+            model_id, attn_implementation="sdpa", **kwargs
+        )
+    for name, parameter in model.named_parameters():
+        frozen = any(token in name.lower() for token in ("visual", "vision", "merger", "projector"))
+        parameter.requires_grad = not frozen
+    model.config.use_cache = False
+    if args.gradient_checkpointing and hasattr(model, "enable_input_require_grads"):
+        model.enable_input_require_grads()
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in model.parameters())
+    print(f"Full FT trainable params: {trainable:,} / {total:,} ({100*trainable/total:.2f}%)")
+    return model, False
 
 
 class HardNegativeTrainer(Trainer):
@@ -119,15 +149,21 @@ class HardNegativeTrainer(Trainer):
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         counts = inputs.pop("candidate_counts").tolist()
+        key_weights = inputs.pop("key_weights", None)
+        if key_weights is not None:
+            key_weights = key_weights.tolist()
+        else:
+            key_weights = [1.0] * len(counts)
         labels = inputs.pop("labels")
         outputs = model(**inputs)
         scores = self._candidate_scores(outputs.logits, labels)
         losses = []
+        weights = []
         if self.loss_mode == "dpo":
             ref_scores = self._reference_scores(model, inputs, labels)
             policy_groups = torch.split(scores, counts)
             ref_groups = torch.split(ref_scores, counts)
-            for policy_group, ref_group in zip(policy_groups, ref_groups):
+            for group_idx, (policy_group, ref_group) in enumerate(zip(policy_groups, ref_groups)):
                 positive = policy_group[0]
                 negatives = policy_group[1:]
                 ce = -positive
@@ -137,8 +173,9 @@ class HardNegativeTrainer(Trainer):
                 else:
                     preference = positive.new_zeros(())
                 losses.append(preference + self.ce_weight * ce)
+                weights.append(key_weights[group_idx])
         else:
-            for group in torch.split(scores, counts):
+            for group_idx, group in enumerate(torch.split(scores, counts)):
                 positive = group[0]
                 negatives = group[1:]
                 ce = -positive
@@ -153,7 +190,10 @@ class HardNegativeTrainer(Trainer):
                 else:
                     contrast = positive.new_zeros(())
                 losses.append(ce + self.neg_weight * contrast)
-        loss = torch.stack(losses).mean()
+                weights.append(key_weights[group_idx])
+        loss_tensor = torch.stack(losses)
+        weight_tensor = torch.tensor(weights, dtype=loss_tensor.dtype, device=loss_tensor.device)
+        loss = (loss_tensor * weight_tensor).sum() / weight_tensor.sum().clamp(min=1e-6)
         return (loss, outputs) if return_outputs else loss
 
 
@@ -165,6 +205,16 @@ def main():
         torch.cuda.reset_peak_memory_stats()
 
     processor = load_processor(args.model_id, args)
+    key_weights = {}
+    for item in args.key_weights.split(","):
+        if "=" not in item:
+            continue
+        key, value = item.split("=", 1)
+        key_weights[key.strip()] = float(value)
+    confusion_map = {}
+    if args.confusion_map:
+        with open(args.confusion_map, encoding="utf-8") as handle:
+            confusion_map = json.load(handle)
     dataset = UmuHardNegativeDataset(
         args.parquet,
         processor,
@@ -173,11 +223,18 @@ def main():
         hard_neg_k=args.hard_neg_k,
         exclude_keys=tuple(item.strip() for item in args.exclude_keys.split(",") if item.strip()),
         seed=args.seed,
+        confusion_map=confusion_map,
+        key_weights=key_weights,
     )
     if not dataset:
         raise ValueError("no hard-negative samples were constructed")
 
-    model, used_unsloth = load_model(args.model_id, args)
+    if args.full_ft:
+        model, used_unsloth = load_full_ft(args.model_id, args)
+    else:
+        if not args.init_adapter:
+            raise ValueError("--init_adapter is required unless --full_ft")
+        model, used_unsloth = load_model(args.model_id, args)
     if args.loss_mode == "dpo":
         if not args.ref_adapter:
             raise ValueError("--ref_adapter is required for --loss_mode dpo")
@@ -202,7 +259,7 @@ def main():
         lr_scheduler_type="cosine",
         warmup_ratio=0.03,
         weight_decay=0.0,
-        optim=resolve_optim(),
+        optim=args.optimizer or resolve_optim(),
         bf16=args.bf16,
         logging_steps=args.logging_steps,
         logging_dir=args.logging_dir or os.path.join(checkpoint_dir, "tensorboard"),
