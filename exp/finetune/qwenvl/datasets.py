@@ -139,11 +139,15 @@ class UmuHardNegativeDataset(Dataset):
         hard_neg_k: int = 4,
         exclude_keys=("Name", "Description"),
         seed: int = 42,
+        confusion_map=None,
+        key_weights=None,
     ):
         self.processor = processor
         self.merge_size = getattr(processor.image_processor, "merge_size", 2)
         self.hard_neg_k = hard_neg_k
         self.seed = seed
+        self.confusion_map = confusion_map or {}
+        self.key_weights = key_weights or {}
         df = pd.read_parquet(parquet_path).reset_index(drop=True)
 
         exclude_keys = {str(key) for key in exclude_keys}
@@ -203,6 +207,7 @@ class UmuHardNegativeDataset(Dataset):
                 "answer": item["answer"],
                 "negatives": item["negatives"],
                 "type": item["type"],
+                "key_weight": float(self.key_weights.get(item["key"], 1.0)),
             }
             for item in items
         ]
@@ -213,8 +218,15 @@ class UmuHardNegativeDataset(Dataset):
 
     def _sample_negatives(self, pid, key, answer, values_by_key, row_idx):
         correct = _norm_value(answer)
-        pool = []
+        forced = []
         seen = set()
+        for value in self.confusion_map.get(f"{pid}|{key}", []):
+            normalized = _norm_value(value)
+            if not normalized or normalized == correct or normalized in seen:
+                continue
+            seen.add(normalized)
+            forced.append(value)
+        pool = []
         for other_id, value in values_by_key.get(key, []):
             if other_id == pid:
                 continue
@@ -223,12 +235,15 @@ class UmuHardNegativeDataset(Dataset):
                 continue
             seen.add(normalized)
             pool.append(value)
-        if not pool:
-            return []
         rng = random.Random(self.seed + row_idx + sum(ord(ch) for ch in key))
-        if len(pool) <= self.hard_neg_k:
-            return pool
-        return rng.sample(pool, self.hard_neg_k)
+        need = self.hard_neg_k - len(forced)
+        if need <= 0:
+            return forced[: self.hard_neg_k]
+        if len(pool) <= need:
+            chosen = pool
+        else:
+            chosen = rng.sample(pool, need)
+        return forced + chosen
 
     def __len__(self):
         return len(self.samples)
@@ -256,7 +271,11 @@ class UmuHardNegativeDataset(Dataset):
             if "image_grid_thw" in data:
                 item["image_grid_thw"] = data["image_grid_thw"]
             candidates.append(item)
-        return {"candidates": candidates, "num_candidates": len(candidates)}
+        return {
+            "candidates": candidates,
+            "num_candidates": len(candidates),
+            "key_weight": sample["key_weight"],
+        }
 
 
 def load_eval_samples(parquet_path, modality: str = "mm", limit=None, seed: int = 42):

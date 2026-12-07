@@ -87,6 +87,10 @@ class HardNegativeCollator:
             "labels": labels,
             "attention_mask": input_ids.ne(self.tokenizer.pad_token_id),
             "candidate_counts": torch.tensor(counts, dtype=torch.long),
+            "key_weights": torch.tensor(
+                [float(instance.get("key_weight", 1.0)) for instance in instances],
+                dtype=torch.float32,
+            ),
         }
         if self.include_position_ids:
             position_ids = _pad_position_ids([candidate["position_ids"] for candidate in candidates])
