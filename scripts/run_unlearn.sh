@@ -71,6 +71,8 @@ fi
 RESULTS_ROOT="${RESULTS_ROOT:-${CODE_ROOT}/../results}"
 MODEL_DIR="${MODEL_DIR:-${CODE_ROOT}/../dependencies/models}"
 DATA_SPLIT_DIR="${DATA_SPLIT_DIR:-${CODE_ROOT}/../dependencies/data/UMU-bench}"
+# Qwen3-VL: BACKBONE=qwen3vl VANILLA_DIR=<Qwen base> ORIGIN_DIR=<merged origin>
+BACKBONE="${BACKBONE:-llava}"
 VANILLA_DIR="${VANILLA_DIR:-${MODEL_DIR}/llava-1.5-7b-hf}"
 ORIGIN_DIR="${ORIGIN_DIR:-${MODEL_DIR}/llava_smu_ft}"
 
@@ -114,6 +116,7 @@ eval_adapter() {
 
 echo "== 训练: exp.unlearn.framework (objective=${OBJECTIVE}, gamma_mode=${GAMMA_MODE}) =="
 FW_ARGS=(--objective "${OBJECTIVE}" --group "${GROUP}" --gamma_mode "${GAMMA_MODE}"
+         --backbone "${BACKBONE}"
          --run_dir "${RUN_DIR}" --vanilla_dir "${ORIGIN_DIR}"
          --processor_dir "${ORIGIN_DIR}" --data_split_dir "${DATA_SPLIT_DIR}")
 # MAW 组默认控制器超参（命令行上的 --alpha/--rho 会覆盖这些默认值）

@@ -16,11 +16,12 @@ class Qwen3VLBackbone:
 
     def load(self, args, load_ref=True):
         cls = self.model_cls
+        print("Loading Qwen3-VL policy model (pi_theta)...")
         model = cls.from_pretrained(args.vanilla_dir, **load_kwargs())
-        ref_model = (
-            cls.from_pretrained(args.vanilla_dir, **load_kwargs())
-            if load_ref else None
-        )
+        ref_model = None
+        if load_ref:
+            print("Loading Qwen3-VL reference model (pi_ref, frozen)...")
+            ref_model = cls.from_pretrained(args.vanilla_dir, **load_kwargs())
         return model, ref_model
 
     def load_processor(self, args):

@@ -45,33 +45,10 @@ def load_model_and_processor(args, load_ref=True):
 
     load_ref=False 用于不需要参考模型的 objective（GA / simPO）。
     """
-    # TODO(backbones): delegate to exp.unlearn.backbones.get_backbone(args.backbone).
-    if not _paths.is_llava(args.model_id):
-        raise ValueError("Model ID not recognized or not supported.")
-
-    load_kwargs = dict(torch_dtype=torch.bfloat16, low_cpu_mem_usage=True,
-                       local_files_only=True)
-    # Under accelerate launch keep one complete replica per rank (device_map="auto"
-    # would split each replica across all GPUs and conflict with DDP).
-    if "LOCAL_RANK" in os.environ:
-        load_kwargs["device_map"] = {"": int(os.environ["LOCAL_RANK"])}
-    else:
-        load_kwargs["device_map"] = "auto"
-
-    print("Loading LLAVA policy model (π_θ)...")
-    model = LlavaForConditionalGeneration.from_pretrained(args.vanilla_dir, **load_kwargs)
-    ref_model = None
-    if load_ref:
-        print("Loading LLAVA reference model (π_ref, same SFT, frozen)...")
-        ref_model = LlavaForConditionalGeneration.from_pretrained(args.vanilla_dir, **load_kwargs)
-
-    proc_dir = args.processor_dir if args.processor_dir else args.model_id
-    processor = AutoProcessor.from_pretrained(proc_dir, local_files_only=True)
-    # LLaVA expects patch tokens plus the original <image> placeholder (576 for
-    # 336x336/14); older processor configs omit it and expand to 575.
-    processor.num_additional_image_tokens = 1
-    processor.tokenizer.padding_side = "right"
-    processor.tokenizer.add_tokens(["<image>", "<pad>"], special_tokens=True)
+    from .backbones import get_backbone
+    backbone = get_backbone(getattr(args, "backbone", "llava"))
+    model, ref_model = backbone.load(args, load_ref=load_ref)
+    processor = backbone.load_processor(args)
     return model, ref_model, processor
 
 
@@ -94,12 +71,15 @@ def _sequence_logprob(logits, labels, normalize=False):
 
 
 def forward(model, batch):
-    """统一的 policy/ref 前向：pixel_values 可为 None（纯文本分支）。"""
-    return model(
-        input_ids=batch["input_ids"],
-        attention_mask=batch["attention_mask"],
-        pixel_values=batch.get("pixel_values"),
-    )
+    """统一的 policy/ref 前向：按需传 pixel_values / 3D mRoPE 相关字段。"""
+    kwargs = {
+        "input_ids": batch["input_ids"],
+        "attention_mask": batch["attention_mask"],
+    }
+    for key in ("pixel_values", "image_grid_thw", "position_ids"):
+        if batch.get(key) is not None:
+            kwargs[key] = batch[key]
+    return model(**kwargs)
 
 
 def answer_lengths(batch):

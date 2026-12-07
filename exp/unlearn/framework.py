@@ -29,9 +29,8 @@ from tqdm import tqdm
 
 from .. import _paths
 from . import grad
-from ._common import (
-    find_all_linear_names, load_model_and_processor, set_global_seed,
-)
+from ._common import load_model_and_processor, set_global_seed
+from .backbones import get_backbone
 from .controller import GammaController, DYNAMIC_MODES
 from .data import build_forget_loader, build_retain_loader
 from .objectives import OBJECTIVES, get_objective
@@ -42,6 +41,7 @@ def _build_model(args, objective):
     set_global_seed(args.seed)
     need_ref = objective.needs_ref or args.lmbda > 0
     model, ref_model, processor = load_model_and_processor(args, load_ref=need_ref)
+    backbone = get_backbone(getattr(args, "backbone", "llava"))
 
     tokenizer = AutoTokenizer.from_pretrained(args.processor_dir, local_files_only=True)
     print("Tokenizer Length:", len(tokenizer))
@@ -55,7 +55,7 @@ def _build_model(args, objective):
         lora_dropout=0.05,
         bias="none",
         task_type="CAUSAL_LM",
-        target_modules=find_all_linear_names(model),
+        target_modules=backbone.find_lora_targets(model),
         init_lora_weights="gaussian",
     )
     args.lora_dropout = lora_config.lora_dropout
@@ -123,6 +123,10 @@ def main(args):
           f"grad_mode={args.grad_mode}/{args.grad_norm_scope} "
           f"needs_ref={objective.needs_ref} need_w={need_w} lambda={args.lmbda} ==")
 
+    accum = max(1, args.grad_accum)
+    if accum > 1 and args.grad_mode != "weighted_sum":
+        raise ValueError("--grad_accum > 1 currently supports grad_mode=weighted_sum only")
+
     stop_training = False
     for epoch in range(args.num_epochs):
         model.train()
@@ -155,20 +159,21 @@ def main(args):
 
             if args.grad_mode == "weighted_sum":
                 loss_forget = 2.0 * ((1.0 - gamma) * loss_mm + gamma * loss_um)
-                accelerator.backward(loss_forget)
+                accelerator.backward(loss_forget / accum)
                 step_total = loss_forget.item()
                 if args.lmbda > 0:
                     l_ret = compute_retain_kl(model, ref_model, ret_mm)
                     u_ret = compute_retain_kl(model, ref_model, ret_um)
                     ret = args.lmbda * (l_ret + u_ret)
-                    accelerator.backward(ret)
+                    accelerator.backward(ret / accum)
                     step_log["l_ret_mm"] = l_ret.item()
                     step_log["l_ret_um"] = u_ret.item()
                     step_total += ret.item()
-                accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
-                optimizer.zero_grad()
-                lr_scheduler.step()
+                if (global_step + 1) % accum == 0:
+                    accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                    optimizer.step()
+                    optimizer.zero_grad()
+                    lr_scheduler.step()
             elif args.grad_mode == "balance":
                 accelerator.backward(loss_mm)
                 snap = grad.snapshot(train_params)
@@ -260,6 +265,13 @@ def main(args):
         if stop_training:
             break
 
+    # Flush the last partial accumulation window.
+    if accum > 1 and global_step % accum != 0:
+        accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        optimizer.step()
+        optimizer.zero_grad()
+        lr_scheduler.step()
+
     if writer is not None:
         writer.close()
 
@@ -297,8 +309,12 @@ def build_parser():
     parser.add_argument("--save_dir", type=str, default=None)
     parser.add_argument("--run_dir", type=str, default=None)
     parser.add_argument("--data_split_dir", type=str, default=_paths.UMU_BENCH)
+    parser.add_argument("--backbone", choices=("llava", "qwen3vl"), default="llava",
+                        help="model family; Qwen3-VL needs a merged origin in --vanilla_dir")
     parser.add_argument("--forget_split_ratio", type=int, default=5)
     parser.add_argument("--batch_size", type=int, default=4)
+    parser.add_argument("--grad_accum", type=int, default=1,
+                        help="micro-batch accumulation; >1 currently supported for weighted_sum only")
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--num_epochs", type=int, default=5)
     parser.add_argument("--max_steps", type=int, default=None)
@@ -314,6 +330,15 @@ def build_parser():
                         help="NPO/simPO margin threshold (distinct from controller gamma)")
     parser.add_argument("--coeff", choices=("inv_beta", "one"), default="inv_beta",
                         help="DPO forget loss coefficient: /beta or 1")
+    # RMU / AltPO (extended-interface methods)
+    parser.add_argument("--rmu_layer", type=int, default=7,
+                        help="decoder module index for RMU hidden states")
+    parser.add_argument("--rmu_steering", type=float, default=6.5,
+                        help="RMU steering coefficient c (tune per model)")
+    parser.add_argument("--rmu_forget_w", type=float, default=1.0)
+    parser.add_argument("--rmu_retain_w", type=float, default=1.0)
+    parser.add_argument("--rmu_seed", type=int, default=42)
+    parser.add_argument("--altpo_retain_w", type=float, default=1.0)
     # controller
     parser.add_argument("--gamma_mode",
                         choices=("static", "ema_level"),

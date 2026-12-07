@@ -1,6 +1,7 @@
 """LLaVA-1.5 backbone (current production path)."""
 from transformers import AutoProcessor, LlavaForConditionalGeneration
 
+from .. import _paths
 from .._common import find_all_linear_names
 from .base import first_attr, load_kwargs
 
@@ -10,11 +11,14 @@ class LlavaBackbone:
     model_cls = LlavaForConditionalGeneration
 
     def load(self, args, load_ref=True):
+        if not _paths.is_llava(args.model_id):
+            raise ValueError("Model ID not recognized as LLaVA.")
+        print("Loading LLAVA policy model (pi_theta)...")
         model = self.model_cls.from_pretrained(args.vanilla_dir, **load_kwargs())
-        ref_model = (
-            self.model_cls.from_pretrained(args.vanilla_dir, **load_kwargs())
-            if load_ref else None
-        )
+        ref_model = None
+        if load_ref:
+            print("Loading LLAVA reference model (pi_ref, frozen)...")
+            ref_model = self.model_cls.from_pretrained(args.vanilla_dir, **load_kwargs())
         return model, ref_model
 
     def load_processor(self, args):

@@ -11,6 +11,7 @@ from torch.utils.data import DataLoader, RandomSampler
 
 from ._common import load_idk
 from ._paired import PairedDataset, build_pairs, collate_dpo, collate_plain
+from .qwen_collate import qwen_collate_dpo, qwen_collate_plain
 
 
 def _parquets(data_split_dir, ratio):
@@ -21,8 +22,9 @@ def _parquets(data_split_dir, ratio):
 
 
 def _retain_collate(examples, processor, args):
-    """collate_plain 对 plain 分支返回 tuple (ids, attn, pixel, labels)；
-    统一转成 dict，保证 retain/framework 侧接口一致。"""
+    """plain 分支统一成 dict，保证 retain/framework 侧接口一致。"""
+    if getattr(args, "backbone", "llava") == "qwen3vl":
+        return qwen_collate_plain(examples, processor, args)
     plain = collate_plain(examples, processor, args)
 
     def as_dict(item):
@@ -42,8 +44,12 @@ def build_forget_loader(args, processor):
     print(f"Loaded {len(idk_list)} IDK responses")
     forget_pairs = build_pairs(df_forget)
     forget_ds = PairedDataset(forget_pairs, dpo=True, idk_list=idk_list)
+    if getattr(args, "backbone", "llava") == "qwen3vl":
+        collate_fn = lambda x: qwen_collate_dpo(x, processor, args)
+    else:
+        collate_fn = lambda x: collate_dpo(x, processor, args)
     dl_forget = DataLoader(forget_ds, batch_size=args.batch_size, shuffle=True,
-                           collate_fn=lambda x: collate_dpo(x, processor, args))
+                           collate_fn=collate_fn)
     print(f"Forget DPO pairs: {len(forget_ds)}")
     return dl_forget, len(forget_ds)
 
