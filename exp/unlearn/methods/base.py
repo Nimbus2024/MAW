@@ -25,6 +25,7 @@ class Objective:
     fn: Callable
     # reserved hooks for RMU / AltPO
     needs_hidden: bool = False
+    needs_retain: bool = False
     prepare: Optional[Callable] = None
     extra_loss: Optional[Callable] = None
 

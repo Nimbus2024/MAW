@@ -1,0 +1,32 @@
+# Adding a baseline
+
+1. Create `methods/<name>.py` with a pure loss:
+
+   ```python
+   def <name>(model, ref, l, w, args):
+       ...
+       return loss, reward_l, reward_w  # reward_w may be None
+   ```
+
+   `l` is the forget branch, `w` is the idk branch (may be None). `reward_*`
+   are length-normalized, detached per-sample values for the controller.
+
+2. Declare dependencies in `registry.py`:
+   - `needs_ref=True` if the loss uses the frozen reference model.
+   - `needs_w=True` if it uses the idk branch.
+   - `needs_retain=True` if it needs a retain batch.
+   - `needs_hidden=True` if it needs hidden states (RMU).
+   - `prepare=...` for one-time setup (e.g. AltPO alternate answers).
+
+3. Register the `Objective` in `registry.py`. `objectives.py` re-exports the
+   registry, so `framework.py` and old scripts keep working.
+
+4. Methods that need more than `(model, ref, l, w, args)` (RMU, AltPO) are
+   implemented in their own modules but **not registered** until
+   `framework.py` passes retain / alt batches. See `rmu.py`, `altpo.py`.
+
+5. Smoke test on the server:
+
+   ```bash
+   python -m exp.unlearn.framework --objective <name> --max_steps 2 ...
+   ```

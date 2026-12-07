@@ -45,6 +45,7 @@ def load_model_and_processor(args, load_ref=True):
 
     load_ref=False 用于不需要参考模型的 objective（GA / simPO）。
     """
+    # TODO(backbones): delegate to exp.unlearn.backbones.get_backbone(args.backbone).
     if not _paths.is_llava(args.model_id):
         raise ValueError("Model ID not recognized or not supported.")
 
