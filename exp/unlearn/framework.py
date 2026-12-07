@@ -90,6 +90,8 @@ def main(args):
     if args.objective == "RMU" and args.lmbda > 0:
         print("RMU: forcing lmbda=0 (RMU has its own retain term)")
         args.lmbda = 0.0
+    if args.objective == "RMU" and args.gamma_mode in DYNAMIC_MODES:
+        raise ValueError("RMU currently supports static gamma only")
     controller = GammaController(args)
 
     model, ref_model, processor = _build_model(args, objective)

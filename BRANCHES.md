@@ -36,5 +36,5 @@
 ## 待办
 
 - 服务器 WIP 已导入 `wip/server-mcq` 并合入 `dev`；服务器工作区仍有探索线未提交文件（与 `explore/ai-research` 一致），不再重复提交。
-- `feat/baselines`：`objectives.py → methods/` 已完成；下一步补 SimNPO / RMU / AltPO，再补 `backbones/`（LLaVA/Qwen）和 `--grad_accum`。
+- `feat/baselines`：`methods/` 拆分、SimNPO、RMU、backbones（LLaVA/Qwen）、Qwen collator、`--grad_accum` 已完成；AltPO 还等 alternate-answer 数据。
 - `feat/eval`：`likelihood.py` + `select_checkpoint.py`。
