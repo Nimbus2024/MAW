@@ -14,6 +14,7 @@ from .dpo import dpo
 from .ga import ga
 from .klmin import klmin
 from .npo import npo
+from .rmu import rmu_objective
 from .simnpo import simnpo
 from .simpo import simpo
 
@@ -23,13 +24,15 @@ OBJECTIVES = {
     "SimNPO": Objective("SimNPO", needs_ref=False, needs_w=False, fn=simnpo),
     "simPO": Objective("simPO", needs_ref=False, needs_w=True, fn=simpo),
     "DPO": Objective("DPO", needs_ref=True, needs_w=True, fn=dpo),
+    "RMU": Objective("RMU", needs_ref=True, needs_w=False, fn=rmu_objective,
+                     needs_hidden=True, needs_retain=True),
     "KLmin": Objective("KLmin", needs_ref=True, needs_w=False, fn=klmin),
 }
 
-# RMU / AltPO are implemented in rmu.py / altpo.py but intentionally not
-# registered yet: they need retain / alternate-answer batches that the current
-# framework loop does not pass. Register them once framework.py supports
-# Objective.needs_retain and the data pipeline provides alt batches.
+# AltPO is implemented in altpo.py but intentionally not registered yet: it
+# needs M alternate-answer batches that the current data pipeline does not
+# produce. Register it once `prepare_altpo_answers` (or an offline alt dataset)
+# is wired into the training loop.
 
 
 def get_objective(name: str) -> Objective:

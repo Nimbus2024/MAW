@@ -6,10 +6,10 @@ single place where they are declared. See registry.py for the checklist.
 from .altpo import altpo_loss, prepare_altpo_answers
 from .base import Objective
 from .registry import OBJECTIVES, get_objective
-from .rmu import rmu_loss
+from .rmu import rmu_loss, rmu_objective
 from .simnpo import simnpo
 
 __all__ = [
     "Objective", "OBJECTIVES", "get_objective",
-    "simnpo", "rmu_loss", "altpo_loss", "prepare_altpo_answers",
+    "simnpo", "rmu_loss", "rmu_objective", "altpo_loss", "prepare_altpo_answers",
 ]

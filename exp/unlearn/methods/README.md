@@ -21,9 +21,12 @@
 3. Register the `Objective` in `registry.py`. `objectives.py` re-exports the
    registry, so `framework.py` and old scripts keep working.
 
-4. Methods that need more than `(model, ref, l, w, args)` (RMU, AltPO) are
-   implemented in their own modules but **not registered** until
-   `framework.py` passes retain / alt batches. See `rmu.py`, `altpo.py`.
+4. Methods that need more than `(model, ref, l, w, args)`:
+   - **RMU** is registered; `framework.py` passes `retain=...` for
+     `Objective.needs_retain`. Use `--lmbda 0` because RMU has its own retain
+     term.
+   - **AltPO** is implemented in `altpo.py` but not registered: it still needs
+     M alternate-answer batches (`prepare_altpo_answers` or an offline dataset).
 
 5. Smoke test on the server:
 

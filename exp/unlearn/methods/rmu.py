@@ -49,6 +49,13 @@ def _control_vector(dim, coeff, device, dtype, seed):
     return v.to(device=device, dtype=dtype)
 
 
+def rmu_objective(model, ref, l, w, args, retain=None):
+    """Framework adapter: `l` is the forget batch, `retain` the retain batch."""
+    if retain is None:
+        raise ValueError("RMU needs a retain batch; framework must pass needs_retain")
+    return rmu_loss(model, ref, l, retain, args)
+
+
 def rmu_loss(model, ref, forget_batch, retain_batch, args, backbone=None):
     """One RMU step for one modality (call separately for mm and um)."""
     if backbone is None:

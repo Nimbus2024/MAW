@@ -87,6 +87,9 @@ def _build_model(args, objective):
 
 def main(args):
     objective = get_objective(args.objective)
+    if args.objective == "RMU" and args.lmbda > 0:
+        print("RMU: forcing lmbda=0 (RMU has its own retain term)")
+        args.lmbda = 0.0
     controller = GammaController(args)
 
     model, ref_model, processor = _build_model(args, objective)
@@ -136,11 +139,20 @@ def main(args):
 
         for pair_forget, pair_retain in progress:
             mm, um = pair_forget["mm"], pair_forget["um"]
+            ret_mm, ret_um = pair_retain["mm"], pair_retain["um"]
             w_mm = mm["batch_w"] if need_w else None
             w_um = um["batch_w"] if need_w else None
 
-            loss_mm, rl_mm, rw_mm = objective.fn(model, ref_model, mm["batch_l"], w_mm, args)
-            loss_um, rl_um, rw_um = objective.fn(model, ref_model, um["batch_l"], w_um, args)
+            if objective.needs_retain:
+                loss_mm, rl_mm, rw_mm = objective.fn(
+                    model, ref_model, mm["batch_l"], w_mm, args, retain=ret_mm)
+                loss_um, rl_um, rw_um = objective.fn(
+                    model, ref_model, um["batch_l"], w_um, args, retain=ret_um)
+            else:
+                loss_mm, rl_mm, rw_mm = objective.fn(
+                    model, ref_model, mm["batch_l"], w_mm, args)
+                loss_um, rl_um, rw_um = objective.fn(
+                    model, ref_model, um["batch_l"], w_um, args)
 
             step_log = {"loss_mm": loss_mm.item(), "loss_um": loss_um.item()}
             if controller.needs_margin:
@@ -154,8 +166,6 @@ def main(args):
                 gamma = controller.static_value()
                 gap = 0.0
                 step_log["gamma"] = gamma
-
-            ret_mm, ret_um = pair_retain["mm"], pair_retain["um"]
 
             if args.grad_mode == "weighted_sum":
                 loss_forget = 2.0 * ((1.0 - gamma) * loss_mm + gamma * loss_um)
