@@ -1,0 +1,39 @@
+# 分支与代码组织
+
+> 更新：2026-12-07
+
+## 分支角色
+
+| 分支 | 角色 | 起点 / 说明 |
+|---|---|---|
+| `main` | 稳定发布分支 | 只合并“主实验确认要用”的代码；里程碑时从 `dev` 快进/合并 |
+| `dev` | 集成分支 | 所有新功能先落这里；当前 = Qwen hard-neg 4 commits + eval full-data QA |
+| `feat/baselines` | 新 baseline | NPO / SimNPO / RMU / AltPO + LLaVA/Qwen 双 backbone + 1 卡适配 |
+| `feat/eval` | 测量与选点 | 逐样本似然导出、保留下限 checkpoint 选择、D_f/D_r/D_i 统计 |
+| `feat/method` | 我们的方法 | 样本对内约束（从 `feat/baselines` 起） |
+| `explore/ai-research` | 探索线（不进主线） | `fc_probe` / `mediator_*` / `failure_analysis` / per-sample logging |
+| `research/cross-modal-mechanism` | 历史分支 | Qwen hard-neg / DPO / listwise 的原始分支；`dev` 已包含 |
+| `autoresearch` | 历史别名 | 指向 `891cf4d`；仅作历史参考，不要 push |
+
+## 规则
+
+1. 新功能一律从 `dev` 切 `feat/*`，完成后合回 `dev`；`main` 只在里程碑合并。
+2. `dev` 是唯一集成分支；不要直接往 `main` 提交功能代码。
+3. `explore/*` 只放探索性脚本和结果，不参与主实验；需要复用时 cherry-pick 到 `feat/*`。
+4. 服务器上的实验代码必须先落 git，再跑正式实验；禁止只留在服务器工作区。
+5. 代码同步：本地 push → 服务器 pull；禁止用 `rsync` 同步代码。
+
+## 快照 tag
+
+| tag | commit | 含义 |
+|---|---|---|
+| `snapshot/20261207-main-e5d4a2e` | `e5d4a2e` | 旧 main |
+| `snapshot/20261207-rcm-b48f7fd` | `b48f7fd` | Qwen hard-neg 分支 tip |
+| `snapshot/20261207-auto-891cf4d` | `891cf4d` | eval full-data QA |
+| `legacy-pre-framework-refactor` | — | 统一框架重构前 |
+
+## 待办
+
+- 服务器 `autoresearch`（`b48f7fd` + 未提交 MCQ/eval）尚未导入；恢复 SSH 后建 `wip/server-mcq` 保存并合入 `dev`。
+- `feat/baselines`：先把 `exp/unlearn/objectives.py` 拆成 `exp/unlearn/methods/`，再补 `backbones/`（LLaVA/Qwen）。
+- `feat/eval`：`likelihood.py` + `select_checkpoint.py`。
