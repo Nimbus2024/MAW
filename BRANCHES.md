@@ -37,4 +37,4 @@
 
 - 服务器 WIP 已导入 `wip/server-mcq` 并合入 `dev`；服务器工作区仍有探索线未提交文件（与 `explore/ai-research` 一致），不再重复提交。
 - `feat/baselines`：`methods/` 拆分、SimNPO、RMU、AltPO（同 key 异实体 alternates）、backbones（LLaVA/Qwen）、Qwen collator、`--grad_accum` 已完成；LLaVA/Qwen smoke 已覆盖。
-- `feat/eval`：`likelihood.py` + `select_checkpoint.py`。
+- `feat/eval`：`likelihood.py` + `pair_gap.py` + `select_checkpoint.py` 已完成；LLaVA/Qwen 的 forget_5、LLaVA real_person 已跑通。
