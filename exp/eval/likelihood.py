@@ -131,6 +131,7 @@ def main():
         model = PeftModel.from_pretrained(model, args.adapter)
     model.eval()
     model.config.use_cache = False
+    device = next(model.parameters()).device
 
     if args.split.startswith("real"):
         samples = list(_real_samples(args.data_split_dir, args.split, forms, args.limit))
@@ -152,6 +153,8 @@ def main():
                     batch = _build_qwen_batch(chunk, processor, args)
                 else:
                     batch = _plain_prompt_with_answers(chunk, processor, args)
+                batch = {k: (v.to(device) if torch.is_tensor(v) else v)
+                         for k, v in batch.items()}
                 outputs = forward(model, batch)
                 lp_sum = _sequence_logprob(outputs.logits, batch["labels"], normalize=False)
                 lp_mean = _sequence_logprob(outputs.logits, batch["labels"], normalize=True)
