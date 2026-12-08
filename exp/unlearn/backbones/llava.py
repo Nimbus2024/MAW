@@ -1,7 +1,7 @@
 """LLaVA-1.5 backbone (current production path)."""
 from transformers import AutoProcessor, LlavaForConditionalGeneration
 
-from .. import _paths
+from ... import _paths
 from .._common import find_all_linear_names
 from .base import first_attr, load_kwargs
 
