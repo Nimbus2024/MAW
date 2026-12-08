@@ -17,6 +17,13 @@ import torch.nn.functional as F
 from .base import _policy_logp
 
 
+def altpo_objective(model, ref, l, w, args, retain=None, alt=None):
+    """Framework adapter: `alt` is the list of alternate-answer batches."""
+    if retain is None or not alt:
+        raise ValueError("AltPO needs both retain and alternate-answer batches")
+    return altpo_loss(model, ref, l, alt, retain, args)
+
+
 def altpo_loss(model, ref, forget_batch, alt_batches, retain_batch, args):
     neg = _policy_logp(model, forget_batch) - _policy_logp(ref, forget_batch)
     pos = torch.stack([

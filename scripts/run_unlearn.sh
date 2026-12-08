@@ -14,6 +14,7 @@
 #   ./scripts/run_unlearn.sh NPO --eval                # baseline NPO
 #   ./scripts/run_unlearn.sh SimNPO --eval             # baseline SimNPO
 #   ./scripts/run_unlearn.sh RMU --lmbda 0 --eval      # RMU 自带 retain 项
+#   ./scripts/run_unlearn.sh AltPO --lmbda 0 --eval    # AltPO 自带 retain 项
 #   ./scripts/run_unlearn.sh MAW/GA --eval             # MAW+GA (动态 γ)
 #   ./scripts/run_unlearn.sh MAW/NPO --eval --alpha 0.3 # 传框架超参
 #   ./scripts/run_unlearn.sh simPO --eval --gamma 0.3 --lmbda 1.5
@@ -26,7 +27,7 @@ CODE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-python}"
 METHOD="${1:-}"
 [ -n "${METHOD}" ] || {
-  echo "用法: $0 <GA|NPO|SimNPO|simPO|DPO|RMU|KLmin|MAW/GA|MAW/NPO|MAW/simPO|MAW/DPO|MAW/KLmin> [--eval] [framework args...]" >&2
+  echo "用法: $0 <GA|NPO|SimNPO|simPO|DPO|RMU|AltPO|KLmin|MAW/GA|MAW/NPO|MAW/simPO|MAW/DPO|MAW/KLmin> [--eval] [framework args...]" >&2
   exit 1
 }
 shift
@@ -42,7 +43,7 @@ done
 
 # METHOD -> (GROUP, OBJECTIVE, GAMMA_MODE)
 case "${METHOD}" in
-  GA|NPO|SimNPO|simPO|DPO|RMU|KLmin)
+  GA|NPO|SimNPO|simPO|DPO|RMU|AltPO|KLmin)
     GROUP="baseline"; OBJECTIVE="${METHOD}"; GAMMA_MODE="static" ;;
   MAW/GA|MAW/NPO|MAW/simPO|MAW/DPO|MAW/KLmin)
     GROUP="maw"; OBJECTIVE="${METHOD#MAW/}"; GAMMA_MODE="${MAW_GAMMA_MODE:-ema_level}" ;;

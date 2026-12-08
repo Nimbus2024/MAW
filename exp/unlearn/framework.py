@@ -92,6 +92,11 @@ def main(args):
         args.lmbda = 0.0
     if args.objective == "RMU" and args.gamma_mode in DYNAMIC_MODES:
         raise ValueError("RMU currently supports static gamma only")
+    if args.objective == "AltPO" and args.lmbda > 0:
+        print("AltPO: forcing lmbda=0 (AltPO has its own retain term)")
+        args.lmbda = 0.0
+    if args.objective == "AltPO" and args.gamma_mode in DYNAMIC_MODES:
+        raise ValueError("AltPO currently supports static gamma only")
     controller = GammaController(args)
 
     model, ref_model, processor = _build_model(args, objective)
@@ -145,7 +150,14 @@ def main(args):
             w_mm = mm["batch_w"] if need_w else None
             w_um = um["batch_w"] if need_w else None
 
-            if objective.needs_retain:
+            if objective.needs_alt:
+                loss_mm, rl_mm, rw_mm = objective.fn(
+                    model, ref_model, mm["batch_l"], w_mm, args,
+                    retain=ret_mm, alt=mm.get("batch_alt"))
+                loss_um, rl_um, rw_um = objective.fn(
+                    model, ref_model, um["batch_l"], w_um, args,
+                    retain=ret_um, alt=um.get("batch_alt"))
+            elif objective.needs_retain:
                 loss_mm, rl_mm, rw_mm = objective.fn(
                     model, ref_model, mm["batch_l"], w_mm, args, retain=ret_mm)
                 loss_um, rl_um, rw_um = objective.fn(
@@ -350,6 +362,8 @@ def build_parser():
     parser.add_argument("--rmu_forget_w", type=float, default=1.0)
     parser.add_argument("--rmu_retain_w", type=float, default=1.0)
     parser.add_argument("--rmu_seed", type=int, default=42)
+    parser.add_argument("--altpo_m", type=int, default=3,
+                        help="number of alternate answers per forget sample")
     parser.add_argument("--altpo_retain_w", type=float, default=1.0)
     # controller
     parser.add_argument("--gamma_mode",

@@ -10,6 +10,7 @@ Adding a baseline:
    framework.py.
 """
 from .base import Objective
+from .altpo import altpo_objective
 from .dpo import dpo
 from .ga import ga
 from .klmin import klmin
@@ -26,13 +27,10 @@ OBJECTIVES = {
     "DPO": Objective("DPO", needs_ref=True, needs_w=True, fn=dpo),
     "RMU": Objective("RMU", needs_ref=True, needs_w=False, fn=rmu_objective,
                      needs_hidden=True, needs_retain=True),
+    "AltPO": Objective("AltPO", needs_ref=True, needs_w=False, fn=altpo_objective,
+                       needs_retain=True, needs_alt=True),
     "KLmin": Objective("KLmin", needs_ref=True, needs_w=False, fn=klmin),
 }
-
-# AltPO is implemented in altpo.py but intentionally not registered yet: it
-# needs M alternate-answer batches that the current data pipeline does not
-# produce. Register it once `prepare_altpo_answers` (or an offline alt dataset)
-# is wired into the training loop.
 
 
 def get_objective(name: str) -> Objective:

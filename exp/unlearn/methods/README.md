@@ -25,8 +25,9 @@
    - **RMU** is registered; `framework.py` passes `retain=...` for
      `Objective.needs_retain`. Use `--lmbda 0` because RMU has its own retain
      term.
-   - **AltPO** is implemented in `altpo.py` but not registered: it still needs
-     M alternate-answer batches (`prepare_altpo_answers` or an offline dataset).
+   - **AltPO** is registered; `data.py` builds M same-key / different-entity
+     alternates from `full_data` (`--altpo_m`, default 3). It needs
+     `needs_retain` + `needs_alt`; use `--lmbda 0`.
 
 5. Smoke test on the server:
 

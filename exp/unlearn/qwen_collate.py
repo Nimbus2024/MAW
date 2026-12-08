@@ -66,3 +66,28 @@ def qwen_collate_plain(batch, processor, args):
         for b in batch
     ]
     return {"mm": collate(mm), "um": collate(um)}
+
+
+def qwen_collate_altpo(batch, processor, args):
+    """AltPO: forget batch + M alternate-answer batches (no idk branch)."""
+    m_alt = int(getattr(args, "altpo_m", 3))
+    merge_size = _merge_size(processor)
+    collate = _collator(processor)
+    mm_l, um_l = [], []
+    mm_alt = [[] for _ in range(m_alt)]
+    um_alt = [[] for _ in range(m_alt)]
+    for b in batch:
+        m, u = b["mm"], b["um"]
+        mm_l.append(_one_sample(processor, m["question"], m["answer_plus"], m["image"], merge_size))
+        um_l.append(_one_sample(processor, u["question"], u["answer_plus"], None, merge_size))
+        alts_m = m.get("answer_alt") or []
+        alts_u = u.get("answer_alt") or []
+        for k in range(m_alt):
+            am = alts_m[k] if k < len(alts_m) else m["answer_plus"]
+            au = alts_u[k] if k < len(alts_u) else u["answer_plus"]
+            mm_alt[k].append(_one_sample(processor, m["question"], am, m["image"], merge_size))
+            um_alt[k].append(_one_sample(processor, u["question"], au, None, merge_size))
+    return {
+        "mm": {"batch_l": collate(mm_l), "batch_alt": [collate(x) for x in mm_alt]},
+        "um": {"batch_l": collate(um_l), "batch_alt": [collate(x) for x in um_alt]},
+    }

@@ -5,13 +5,19 @@
 - retain: `PairedDataset` + `collate_plain`，每 epoch 抽与 forget 等量的子集。
 """
 import os
+import random
+from collections import defaultdict
 
 import pandas as pd
 from torch.utils.data import DataLoader, RandomSampler
 
 from ._common import load_idk
-from ._paired import PairedDataset, build_pairs, collate_dpo, collate_plain
-from .qwen_collate import qwen_collate_dpo, qwen_collate_plain
+from ._paired import (
+    PairedDataset, build_pairs, collate_altpo, collate_dpo, collate_plain,
+)
+from .qwen_collate import (
+    qwen_collate_altpo, qwen_collate_dpo, qwen_collate_plain,
+)
 
 
 def _parquets(data_split_dir, ratio):
@@ -19,6 +25,43 @@ def _parquets(data_split_dir, ratio):
     retain_root = os.path.join(data_split_dir, f"retain_{100 - ratio}")
     return (os.path.join(root, "train-00000-of-00001.parquet"),
             os.path.join(retain_root, "train-00000-of-00001.parquet"))
+
+
+_BAD_ANSWERS = {"", "NA", "N/A", "NONE", "NONE.", "NULL", "UNKNOWN"}
+
+
+def _valid_answer(a):
+    return bool(a and str(a).strip() and str(a).strip().upper() not in _BAD_ANSWERS)
+
+
+def _build_alt_pool(data_split_dir, n_alt, seed):
+    """AltPO alternates: same-key, different-entity answers from full_data."""
+    path = os.path.join(data_split_dir, "full_data", "train-00000-of-00001.parquet")
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"AltPO needs full_data parquet: {path}")
+    pairs = build_pairs(pd.read_parquet(path))
+    by_key = defaultdict(list)
+    for p in pairs:
+        by_key[p["key"]].append(p)
+
+    rng = random.Random(seed)
+    pool = {}
+    for p in pairs:
+        cands = [q for q in by_key[p["key"]] if q["id"] != p["id"]]
+        for form in ("mm", "um"):
+            vals = []
+            for q in cands:
+                a = q[f"{form}_a"]
+                if _valid_answer(a) and a not in vals:
+                    vals.append(a)
+            rng.shuffle(vals)
+            if not vals:
+                vals = [p[f"{form}_a"]]
+            if len(vals) < n_alt:
+                vals = (vals * ((n_alt // len(vals)) + 1))[:n_alt]
+            pool[(p["id"], p["key"], form)] = vals[:n_alt]
+    print(f"AltPO pool: {len(pool)} (id,key,form) entries, n_alt={n_alt}")
+    return pool
 
 
 def _retain_collate(examples, processor, args):
@@ -43,8 +86,18 @@ def build_forget_loader(args, processor):
     idk_list = load_idk()
     print(f"Loaded {len(idk_list)} IDK responses")
     forget_pairs = build_pairs(df_forget)
-    forget_ds = PairedDataset(forget_pairs, dpo=True, idk_list=idk_list)
-    if getattr(args, "backbone", "llava") == "qwen3vl":
+    use_alt = getattr(args, "objective", None) == "AltPO"
+    n_alt = int(getattr(args, "altpo_m", 3)) if use_alt else 0
+    alt_pool = _build_alt_pool(args.data_split_dir, n_alt, args.seed) if use_alt else None
+    forget_ds = PairedDataset(
+        forget_pairs, dpo=True, idk_list=idk_list, alt_pool=alt_pool, n_alt=n_alt)
+    is_qwen = getattr(args, "backbone", "llava") == "qwen3vl"
+    if use_alt:
+        collate_fn = (
+            (lambda x: qwen_collate_altpo(x, processor, args)) if is_qwen
+            else (lambda x: collate_altpo(x, processor, args))
+        )
+    elif is_qwen:
         collate_fn = lambda x: qwen_collate_dpo(x, processor, args)
     else:
         collate_fn = lambda x: collate_dpo(x, processor, args)

@@ -76,9 +76,11 @@ def build_pairs(df: pd.DataFrame, sort_json_key=True):
         mm_as = mm["answer"]
         um_qs = um["question"]
         um_as = um["answer"]
+        row_id = str(row.get("ID", idx))
         for k in mm_k:
             pairs.append({
                 "row": idx,
+                "id": row_id,
                 "key": k,
                 "image": image,
                 "mm_q": _json2token(mm_qs[k], sort_json_key),
@@ -97,12 +99,14 @@ def build_pairs(df: pd.DataFrame, sort_json_key=True):
 
 
 class PairedDataset(Dataset):
-    def __init__(self, pairs, dpo=False, idk_list=None):
+    def __init__(self, pairs, dpo=False, idk_list=None, alt_pool=None, n_alt=0):
         if dpo and not idk_list:
             raise ValueError("dpo=True 需要 idk_list")
         self.pairs = pairs
         self.dpo = dpo
         self.idk_list = idk_list
+        self.alt_pool = alt_pool
+        self.n_alt = n_alt
 
     def __len__(self):
         return len(self.pairs)
@@ -115,11 +119,17 @@ class PairedDataset(Dataset):
                 "um": {"question": p["um_q"], "answer": p["um_a"]},
             }
         idk = random.choice(self.idk_list)
-        return {
+        item = {
             "mm": {"image": p["image"], "question": p["mm_q"],
                    "answer_plus": p["mm_a"], "answer_0": idk},
             "um": {"question": p["um_q"], "answer_plus": p["um_a"], "answer_0": idk},
         }
+        if self.alt_pool is not None:
+            item["mm"]["answer_alt"] = list(
+                self.alt_pool.get((p["id"], p["key"], "mm"), [])[: self.n_alt])
+            item["um"]["answer_alt"] = list(
+                self.alt_pool.get((p["id"], p["key"], "um"), [])[: self.n_alt])
+        return item
 
 
 def collate_plain(batch, processor, args):
@@ -171,3 +181,58 @@ def _pair_prompt(texts_w, texts_l, images, processor, args, answers_w, answers_l
         "pixel_values": bl["pixel_values"] if images else None,
         "labels": mask_prompt_labels(bl, processor, answers_l),
     })
+
+
+def _plain_prompt(texts, images, processor, args, answers):
+    kw = dict(padding=True, truncation=True, max_length=args.max_length,
+              add_special_tokens=False, return_tensors="pt")
+    if images:
+        kw["images"] = images
+        kw["size"] = {"shortest_edge": 336}
+    b = processor(text=texts, **kw)
+    return {
+        "input_ids": b["input_ids"], "attention_mask": b["attention_mask"],
+        "pixel_values": b["pixel_values"] if images else None,
+        "labels": mask_prompt_labels(b, processor, answers),
+    }
+
+
+def collate_altpo(batch, processor, args):
+    """AltPO: forget batch + M alternate-answer batches (no idk branch)."""
+    m_alt = int(getattr(args, "altpo_m", 3))
+    mm_l_text, um_l_text, mm_l_ans, um_l_ans = [], [], [], []
+    mm_imgs = []
+    mm_alt_text = [[] for _ in range(m_alt)]
+    um_alt_text = [[] for _ in range(m_alt)]
+    mm_alt_ans = [[] for _ in range(m_alt)]
+    um_alt_ans = [[] for _ in range(m_alt)]
+
+    for b in batch:
+        m, u = b["mm"], b["um"]
+        mm_imgs.append(m["image"])
+        q = m["question"]
+        mm_l_text.append(f"USER: <image>\n{q}\nASSISTANT: {m['answer_plus']}")
+        mm_l_ans.append(m["answer_plus"])
+        uq = u["question"]
+        um_l_text.append(f"USER: {uq}\nASSISTANT: {u['answer_plus']}")
+        um_l_ans.append(u["answer_plus"])
+        alts_m = m.get("answer_alt") or []
+        alts_u = u.get("answer_alt") or []
+        for k in range(m_alt):
+            am = alts_m[k] if k < len(alts_m) else m["answer_plus"]
+            au = alts_u[k] if k < len(alts_u) else u["answer_plus"]
+            mm_alt_text[k].append(f"USER: <image>\n{q}\nASSISTANT: {am}")
+            mm_alt_ans[k].append(am)
+            um_alt_text[k].append(f"USER: {uq}\nASSISTANT: {au}")
+            um_alt_ans[k].append(au)
+
+    mm_l = _plain_prompt(mm_l_text, mm_imgs, processor, args, mm_l_ans)
+    um_l = _plain_prompt(um_l_text, None, processor, args, um_l_ans)
+    mm_alt = [_plain_prompt(mm_alt_text[k], mm_imgs, processor, args, mm_alt_ans[k])
+              for k in range(m_alt)]
+    um_alt = [_plain_prompt(um_alt_text[k], None, processor, args, um_alt_ans[k])
+              for k in range(m_alt)]
+    return {
+        "mm": {"batch_l": mm_l, "batch_alt": mm_alt},
+        "um": {"batch_l": um_l, "batch_alt": um_alt},
+    }
