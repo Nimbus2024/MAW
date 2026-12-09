@@ -245,9 +245,13 @@ class VLLMBackend:
         enforce_eager = (
             args.enforce_eager if args.enforce_eager is not None else not self.is_qwen3vl
         )
+        # The merged copy is scratch: point the tokenizer at the real
+        # processor so nothing at generate time reads the merged shards.
+        tokenizer_source = str(Path(args.processor_path).resolve()) if (
+            self.merged_dir is not None and args.processor_path) else engine_source
         llm_kwargs = {
             "model": engine_source,
-            "tokenizer": engine_source,
+            "tokenizer": tokenizer_source,
             "dtype": dtype,
             "tensor_parallel_size": args.tensor_parallel_size,
             "max_model_len": args.max_model_len,
@@ -286,10 +290,6 @@ class VLLMBackend:
             else:
                 self.cleanup()
                 raise
-        if os.environ.get("KEEP_MERGED", "0") != "1":
-            # weights are resident now; the shards on disk are dead weight
-            self.cleanup()
-
     def cleanup(self):
         """Remove the temporary merged LoRA model created for vLLM."""
         if self.merged_dir is None or os.environ.get("KEEP_MERGED", "0") == "1":
