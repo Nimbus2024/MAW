@@ -19,6 +19,9 @@ set -euo pipefail
 
 CODE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-python}"
+if [[ "${PYTHON}" == */* ]]; then
+  export PATH="$(cd "$(dirname "${PYTHON}")" && pwd):${PATH}"
+fi
 # device_map="auto" 会把模型摊到所有可见卡上；统计/落盘都是单卡任务
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"

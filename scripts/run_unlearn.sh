@@ -27,6 +27,10 @@ set -euo pipefail
 
 CODE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-python}"
+# vLLM 的 EngineCore 子进程会调用 ninja；PATH 必须包含解释器所在目录
+if [[ "${PYTHON}" == */* ]]; then
+  export PATH="$(cd "$(dirname "${PYTHON}")" && pwd):${PATH}"
+fi
 METHOD="${1:-}"
 [ -n "${METHOD}" ] || {
   echo "用法: $0 <GA|NPO|SimNPO|UNDIAL|simPO|DPO|RMU|AltPO|KLmin|MAW/GA|MAW/NPO|MAW/simPO|MAW/DPO|MAW/KLmin> [--eval] [framework args...]" >&2
