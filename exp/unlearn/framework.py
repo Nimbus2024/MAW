@@ -13,6 +13,7 @@
     python -m exp.unlearn.framework --objective simPO --gamma_mode ema_level --run_dir results/MAW/simPO/<ts>
 """
 import argparse
+import itertools
 import json
 import os
 import time
@@ -97,12 +98,16 @@ def main(args):
         args.lmbda = 0.0
     if args.objective == "AltPO" and args.gamma_mode in DYNAMIC_MODES:
         raise ValueError("AltPO currently supports static gamma only")
+    if args.no_retain and args.lmbda > 0:
+        raise ValueError("--no_retain 要求 --lmbda 0（forget-only 组不使用 retain KL）")
     controller = GammaController(args)
 
     model, ref_model, processor = _build_model(args, objective)
 
     dl_forget, n_forget = build_forget_loader(args, processor)
-    dl_retain = build_retain_loader(args, processor, n_forget)
+    dl_retain = None if args.no_retain else build_retain_loader(args, processor, n_forget)
+    if args.no_retain:
+        print("--no_retain: skip build_retain_loader (forget-only run, D_r untouched)")
 
     accelerator = Accelerator(
         kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=True)]
@@ -116,14 +121,20 @@ def main(args):
         num_training_steps=len(dl_forget) * args.num_epochs,
     )
 
-    to_prepare = [model, optimizer, dl_forget, dl_retain, lr_scheduler]
+    to_prepare = [model, optimizer, dl_forget]
+    if dl_retain is not None:
+        to_prepare.append(dl_retain)
+    to_prepare.append(lr_scheduler)
     if ref_model is not None:
         to_prepare.insert(1, ref_model)
     model, *prepared = accelerator.prepare(*to_prepare)
+    it = iter(prepared)
     if ref_model is not None:
-        ref_model, optimizer, dl_forget, dl_retain, lr_scheduler = prepared
-    else:
-        optimizer, dl_forget, dl_retain, lr_scheduler = prepared
+        ref_model = next(it)
+    optimizer = next(it)
+    dl_forget = next(it)
+    dl_retain = next(it) if dl_retain is not None else None
+    lr_scheduler = next(it)
 
     need_w = objective.needs_w or controller.needs_margin
     # 梯度归一组（balance 用）；alternate 只需 params 做范数诊断
@@ -141,12 +152,16 @@ def main(args):
     for epoch in range(args.num_epochs):
         model.train()
         total_loss = 0.0
-        progress = tqdm(zip(dl_forget, dl_retain),
+        progress = tqdm(zip(dl_forget, dl_retain if dl_retain is not None
+                            else itertools.repeat(None)),
                         desc=f"Epoch {epoch+1}", total=len(dl_forget))
 
         for pair_forget, pair_retain in progress:
             mm, um = pair_forget["mm"], pair_forget["um"]
-            ret_mm, ret_um = pair_retain["mm"], pair_retain["um"]
+            if pair_retain is None:
+                ret_mm = ret_um = None
+            else:
+                ret_mm, ret_um = pair_retain["mm"], pair_retain["um"]
             w_mm = mm["batch_w"] if need_w else None
             w_um = um["batch_w"] if need_w else None
 
@@ -365,6 +380,11 @@ def build_parser():
     parser.add_argument("--altpo_m", type=int, default=3,
                         help="number of alternate answers per forget sample")
     parser.add_argument("--altpo_retain_w", type=float, default=1.0)
+    # UNDIAL (reference-relative self-distillation, retain-set-free)
+    parser.add_argument("--undial_gamma", type=float, default=4.0,
+                        help="UNDIAL logit demotion strength (paper: 2/4/8)")
+    parser.add_argument("--undial_target", choices=("gold", "argmax"), default="gold",
+                        help="demote the gold answer token or pi_ref's own top-1 token")
     # controller
     parser.add_argument("--gamma_mode",
                         choices=("static", "ema_level"),
@@ -377,6 +397,8 @@ def build_parser():
     parser.add_argument("--bias_correct", choices=("on", "off"), default="on")
     # retain
     parser.add_argument("--lmbda", type=float, default=1.5, help="retain KL 权重（可搜）")
+    parser.add_argument("--no_retain", action="store_true",
+                        help="不构建 retain loader（forget-only 组；要求 --lmbda 0）")
     parser.add_argument("--grad_mode", choices=("weighted_sum", "balance", "alternate"),
                         default="weighted_sum",
                         help="weighted_sum=loss 加权; balance=各模态梯度归一后相加; "

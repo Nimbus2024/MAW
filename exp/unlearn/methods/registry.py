@@ -18,11 +18,13 @@ from .npo import npo
 from .rmu import rmu_objective
 from .simnpo import simnpo
 from .simpo import simpo
+from .undial import undial
 
 OBJECTIVES = {
     "GA": Objective("GA", needs_ref=False, needs_w=False, fn=ga),
     "NPO": Objective("NPO", needs_ref=True, needs_w=False, fn=npo),
     "SimNPO": Objective("SimNPO", needs_ref=False, needs_w=False, fn=simnpo),
+    "UNDIAL": Objective("UNDIAL", needs_ref=True, needs_w=False, fn=undial),
     "simPO": Objective("simPO", needs_ref=False, needs_w=True, fn=simpo),
     "DPO": Objective("DPO", needs_ref=True, needs_w=True, fn=dpo),
     "RMU": Objective("RMU", needs_ref=True, needs_w=False, fn=rmu_objective,

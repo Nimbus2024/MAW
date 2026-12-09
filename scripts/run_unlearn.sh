@@ -6,13 +6,15 @@
 #         runs/<epoch>/{model,metrics}, model/ (最终)
 #
 # 两组(统一框架 L = 2[(1-γ)L_obj(mm)+γL_obj(um)] + λ·KL(ref‖θ)):
-#   baseline : 静态 γ   ->  results/baseline/<GA|NPO|simPO|DPO|KLmin>/<ts>
-#   MAW      : 动态 γ   ->  results/MAW/<GA|NPO|simPO|DPO|KLmin>/<ts>
+#   baseline : 静态 γ   ->  results/baseline/<GA|NPO|SimNPO|UNDIAL|simPO|DPO|RMU|AltPO|KLmin>/<ts>
+#   MAW      : 动态 γ   ->  results/MAW/<GA|NPO|SimNPO|simPO|DPO|KLmin>/<ts>
 #
 # 用法(在 code/ 内、已激活实验 conda 环境, 建议 tmux 运行):
 #   ./scripts/run_unlearn.sh GA --eval                 # baseline GA (静态 γ=0.5)
 #   ./scripts/run_unlearn.sh NPO --eval                # baseline NPO
 #   ./scripts/run_unlearn.sh SimNPO --eval             # baseline SimNPO
+#   ./scripts/run_unlearn.sh UNDIAL --eval             # baseline UNDIAL (NAACL 2025)
+#   ./scripts/run_unlearn.sh GA --no_retain --eval     # forget-only 组：完全不构建 retain loader
 #   ./scripts/run_unlearn.sh RMU --lmbda 0 --eval      # RMU 自带 retain 项
 #   ./scripts/run_unlearn.sh AltPO --lmbda 0 --eval    # AltPO 自带 retain 项
 #   ./scripts/run_unlearn.sh MAW/GA --eval             # MAW+GA (动态 γ)
@@ -27,7 +29,7 @@ CODE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-python}"
 METHOD="${1:-}"
 [ -n "${METHOD}" ] || {
-  echo "用法: $0 <GA|NPO|SimNPO|simPO|DPO|RMU|AltPO|KLmin|MAW/GA|MAW/NPO|MAW/simPO|MAW/DPO|MAW/KLmin> [--eval] [framework args...]" >&2
+  echo "用法: $0 <GA|NPO|SimNPO|UNDIAL|simPO|DPO|RMU|AltPO|KLmin|MAW/GA|MAW/NPO|MAW/simPO|MAW/DPO|MAW/KLmin> [--eval] [framework args...]" >&2
   exit 1
 }
 shift
@@ -43,12 +45,12 @@ done
 
 # METHOD -> (GROUP, OBJECTIVE, GAMMA_MODE)
 case "${METHOD}" in
-  GA|NPO|SimNPO|simPO|DPO|RMU|AltPO|KLmin)
+  GA|NPO|SimNPO|UNDIAL|simPO|DPO|RMU|AltPO|KLmin)
     GROUP="baseline"; OBJECTIVE="${METHOD}"; GAMMA_MODE="static" ;;
   MAW/GA|MAW/NPO|MAW/simPO|MAW/DPO|MAW/KLmin)
     GROUP="maw"; OBJECTIVE="${METHOD#MAW/}"; GAMMA_MODE="${MAW_GAMMA_MODE:-ema_level}" ;;
   *)
-    echo "不支持的方法: ${METHOD} (合法: GA|NPO|simPO|DPO|KLmin 或 MAW/<algo>)" >&2
+    echo "不支持的方法: ${METHOD} (合法: GA|NPO|SimNPO|UNDIAL|simPO|DPO|RMU|AltPO|KLmin 或 MAW/<algo>)" >&2
     exit 1 ;;
 esac
 LABEL="${METHOD}"

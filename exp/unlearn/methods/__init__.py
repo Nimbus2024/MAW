@@ -8,9 +8,10 @@ from .base import Objective
 from .registry import OBJECTIVES, get_objective
 from .rmu import rmu_loss, rmu_objective
 from .simnpo import simnpo
+from .undial import undial
 
 __all__ = [
     "Objective", "OBJECTIVES", "get_objective",
-    "simnpo", "rmu_loss", "rmu_objective",
+    "simnpo", "undial", "rmu_loss", "rmu_objective",
     "altpo_loss", "altpo_objective", "prepare_altpo_answers",
 ]
