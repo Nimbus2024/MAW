@@ -9,11 +9,13 @@ be scheduled in batches.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
 import ast
 import difflib
+import shutil
 import tempfile
 from dataclasses import dataclass
 from io import BytesIO
@@ -150,7 +152,12 @@ class VLLMBackend:
             with open(Path(self.model_source) / "adapter_config.json") as f:
                 adapter_cfg = json.load(f)
             base_source = adapter_cfg.get("base_model_name_or_path") or str(Path("llava_smu_ft").resolve())
-            merged_dir = Path(self.model_source).parent / f".{Path(self.model_source).name}_vllm_merged"
+            # 14 GB per eval: keep it out of the (quota'd) results tree when
+            # VLLM_MERGE_ROOT points at a scratch filesystem.
+            merge_root = Path(os.environ.get("VLLM_MERGE_ROOT") or Path(self.model_source).parent)
+            merge_root.mkdir(parents=True, exist_ok=True)
+            tag = hashlib.md5(str(Path(self.model_source).resolve()).encode()).hexdigest()[:8]
+            merged_dir = merge_root / f"{Path(self.model_source).name}_{tag}_vllm_merged"
             self.merged_dir = merged_dir
             if not (merged_dir / "model.safetensors.index.json").exists():
                 from peft import PeftModel
@@ -279,10 +286,13 @@ class VLLMBackend:
             else:
                 self.cleanup()
                 raise
+        if os.environ.get("KEEP_MERGED", "0") != "1":
+            # weights are resident now; the shards on disk are dead weight
+            self.cleanup()
 
     def cleanup(self):
         """Remove the temporary merged LoRA model created for vLLM."""
-        if self.merged_dir is None:
+        if self.merged_dir is None or os.environ.get("KEEP_MERGED", "0") == "1":
             return
         import shutil
         if self.merged_dir.exists() or self.merged_dir.is_symlink():
