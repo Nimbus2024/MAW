@@ -130,6 +130,10 @@ FW_ARGS=(--objective "${OBJECTIVE}" --group "${GROUP}" --gamma_mode "${GAMMA_MOD
          --backbone "${BACKBONE}"
          --run_dir "${RUN_DIR}" --vanilla_dir "${ORIGIN_DIR}"
          --processor_dir "${ORIGIN_DIR}" --data_split_dir "${DATA_SPLIT_DIR}")
+# baseline 组：交替更新、无 γ、accum=1（命令行参数仍可覆盖）
+if [ "${GROUP}" = "baseline" ]; then
+  FW_ARGS+=(--grad_mode alternate --grad_accum 1)
+fi
 # MAW 组默认控制器超参（命令行上的 --alpha/--rho 会覆盖这些默认值）
 if [ "${GROUP}" = "maw" ]; then
   FW_ARGS+=(--alpha "${MAW_ALPHA:-0.3}" --rho "${MAW_RHO:-0}")

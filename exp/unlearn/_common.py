@@ -52,9 +52,22 @@ def load_model_and_processor(args, load_ref=True):
     return model, ref_model, processor
 
 
+_FP32_LOGPROB = False
+
+
+def set_fp32_logprob(flag: bool) -> None:
+    """loss 路径是否升到 fp32（只影响 log_softmax，不改模型 dtype）。"""
+    global _FP32_LOGPROB
+    _FP32_LOGPROB = bool(flag)
+
+
 def _sequence_logprob(logits, labels, normalize=False):
     """每个样本一个答案 log-prob（labels 中 prompt/padding 为 -100）。"""
-    log_probs = F.log_softmax(logits[:, :-1], dim=-1)
+    logits = logits[:, :-1]
+    if _FP32_LOGPROB:
+        log_probs = F.log_softmax(logits.float(), dim=-1)
+    else:
+        log_probs = F.log_softmax(logits, dim=-1)
     targets = labels[:, 1:]
     valid = targets.ne(-100)
     valid_counts = valid.sum(dim=-1)

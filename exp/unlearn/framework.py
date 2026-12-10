@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """统一 LLM→MLLM 遗忘训练框架（唯一训练入口）。
 
-    L = 2[(1-γ)·L_obj(mm) + γ·L_obj(um)] + λ·KL(π_ref‖π_θ)
-
-- baseline 组：`--gamma_mode static`（常数 γ，默认 0.5）
-- MAW 组    ：`--gamma_mode ema_level`（动态 γ `σ(α·ŝ)`；`rho=0` 时即 `σ(α·gap)`）
-- 方法 = `objectives.py` 里的插件；本文件不含任何具体方法逻辑。
-- 按需前向：静态 γ 且 objective 不需要 w 时，**完全不前向 w**。
+- baseline 组（默认）：**交替更新**，每个 micro-batch 做两次独立更新
+      mm: 前向→反传→step；um: 前向→反传→step
+  步长 = lr（不拆、不按 loss 尺度加权）。一次只有一张计算图存活。
+  理由：Adam 的 RMS 归一让尺度大的 loss 主导，直接相加需要额外的平衡技巧。
+- MAW 组：`--gamma_mode ema_level`（动态 γ `σ(α·ŝ)`），走
+      L = 2[(1-γ)·L_obj(mm) + γ·L_obj(um)] + λ·KL(π_ref‖π_θ)
+  `--grad_mode weighted_sum`（或 balance），γ 由 DPO 隐式 reward 的 margin 驱动。
+- 方法 = `methods/` 里的插件；本文件不含任何具体方法逻辑。
+- 按需前向：objective 不需要 w 时不前向 w。
+- `--fp32_logp`：loss 路径的 log_softmax 升 fp32（只影响数值）。
 
 用法：
     python -m exp.unlearn.framework --objective GA --gamma_mode static --run_dir results/baseline/GA/<ts>
@@ -30,7 +34,7 @@ from tqdm import tqdm
 
 from .. import _paths
 from . import grad
-from ._common import load_model_and_processor, set_global_seed
+from ._common import load_model_and_processor, set_fp32_logprob, set_global_seed
 from .backbones import get_backbone
 from .controller import GammaController, DYNAMIC_MODES
 from .data import build_forget_loader, build_retain_loader
@@ -43,6 +47,11 @@ def _build_model(args, objective):
     need_ref = objective.needs_ref or args.lmbda > 0
     model, ref_model, processor = load_model_and_processor(args, load_ref=need_ref)
     backbone = get_backbone(getattr(args, "backbone", "llava"))
+
+    # 训练期不需要 KV cache（K/V 本来就要留给 backward，这里只是别让它返回）
+    model.config.use_cache = False
+    if ref_model is not None:
+        ref_model.config.use_cache = False
 
     tokenizer = AutoTokenizer.from_pretrained(args.processor_dir, local_files_only=True)
     print("Tokenizer Length:", len(tokenizer))
@@ -100,6 +109,14 @@ def main(args):
         raise ValueError("AltPO currently supports static gamma only")
     if args.no_retain and args.lmbda > 0:
         raise ValueError("--no_retain 要求 --lmbda 0（forget-only 组不使用 retain KL）")
+    if args.grad_mode == "alternate":
+        if args.group != "baseline":
+            raise ValueError("--grad_mode alternate 只用于 baseline 组（MAW 用 weighted_sum）")
+        if args.grad_accum > 1:
+            raise ValueError("--grad_mode alternate 要求 --grad_accum 1")
+        if args.lmbda > 0:
+            raise ValueError("--grad_mode alternate 不支持 retain KL，请设 --lmbda 0")
+    set_fp32_logprob(args.fp32_logp)
     controller = GammaController(args)
 
     model, ref_model, processor = _build_model(args, objective)
@@ -116,9 +133,11 @@ def main(args):
     global_step = 0
 
     optimizer = AdamW(model.parameters(), lr=args.lr)
+    alternate_mode = args.grad_mode == "alternate"
+    steps_per_batch = 2 if alternate_mode else 1
     lr_scheduler = get_scheduler(
         name="linear", optimizer=optimizer, num_warmup_steps=0,
-        num_training_steps=len(dl_forget) * args.num_epochs,
+        num_training_steps=len(dl_forget) * args.num_epochs * steps_per_batch,
     )
 
     to_prepare = [model, optimizer, dl_forget]
@@ -148,6 +167,16 @@ def main(args):
     if accum > 1 and args.grad_mode != "weighted_sum":
         raise ValueError("--grad_accum > 1 currently supports grad_mode=weighted_sum only")
 
+    def _obj_loss(batch_l, w_b, retain_b, alt_b):
+        """按 objective 的接口需求调用；交替模式下每次只算一个分支。"""
+        if objective.needs_alt:
+            return objective.fn(model, ref_model, batch_l, w_b, args,
+                                retain=retain_b, alt=alt_b)
+        if objective.needs_retain:
+            return objective.fn(model, ref_model, batch_l, w_b, args, retain=retain_b)
+        return objective.fn(model, ref_model, batch_l, w_b, args)
+
+    updates = 0
     stop_training = False
     for epoch in range(args.num_epochs):
         model.train()
@@ -165,107 +194,133 @@ def main(args):
             w_mm = mm["batch_w"] if need_w else None
             w_um = um["batch_w"] if need_w else None
 
-            if objective.needs_alt:
-                loss_mm, rl_mm, rw_mm = objective.fn(
-                    model, ref_model, mm["batch_l"], w_mm, args,
-                    retain=ret_mm, alt=mm.get("batch_alt"))
-                loss_um, rl_um, rw_um = objective.fn(
-                    model, ref_model, um["batch_l"], w_um, args,
-                    retain=ret_um, alt=um.get("batch_alt"))
-            elif objective.needs_retain:
-                loss_mm, rl_mm, rw_mm = objective.fn(
-                    model, ref_model, mm["batch_l"], w_mm, args, retain=ret_mm)
-                loss_um, rl_um, rw_um = objective.fn(
-                    model, ref_model, um["batch_l"], w_um, args, retain=ret_um)
-            else:
-                loss_mm, rl_mm, rw_mm = objective.fn(
-                    model, ref_model, mm["batch_l"], w_mm, args)
-                loss_um, rl_um, rw_um = objective.fn(
-                    model, ref_model, um["batch_l"], w_um, args)
-
-            step_log = {"loss_mm": loss_mm.item(), "loss_um": loss_um.item()}
-            if controller.needs_margin:
-                with torch.no_grad():
-                    m_mm = accelerator.reduce((rw_mm - rl_mm).mean(), reduction="mean")
-                    m_um = accelerator.reduce((rw_um - rl_um).mean(), reduction="mean")
-                    gap = float(m_mm - m_um)
-                gamma, info = controller.update(gap)
-                step_log.update(gamma=gamma, gap=gap, M_mm=float(m_mm), M_um=float(m_um), **info)
-            else:
-                gamma = controller.static_value()
-                gap = 0.0
-                step_log["gamma"] = gamma
-
-            if args.grad_mode == "weighted_sum":
-                loss_forget = 2.0 * ((1.0 - gamma) * loss_mm + gamma * loss_um)
-                accelerator.backward(loss_forget / accum)
-                step_total = loss_forget.item()
-                if args.lmbda > 0:
-                    l_ret = compute_retain_kl(model, ref_model, ret_mm)
-                    u_ret = compute_retain_kl(model, ref_model, ret_um)
-                    ret = args.lmbda * (l_ret + u_ret)
-                    accelerator.backward(ret / accum)
-                    step_log["l_ret_mm"] = l_ret.item()
-                    step_log["l_ret_um"] = u_ret.item()
-                    step_total += ret.item()
-                if (global_step + 1) % accum == 0:
+            if alternate_mode:
+                # 交替更新：mm 一次 step、um 一次 step；一次只活一张计算图
+                step_log = {}
+                step_total = 0.0
+                for tag, batch_l, w_b, ret_b, alt_b in (
+                        ("mm", mm["batch_l"], w_mm, ret_mm, mm.get("batch_alt")),
+                        ("um", um["batch_l"], w_um, ret_um, um.get("batch_alt"))):
+                    loss, _rl, _rw = _obj_loss(batch_l, w_b, ret_b, alt_b)
+                    accelerator.backward(loss)
                     accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
                     optimizer.step()
+                    updates += 1
                     optimizer.zero_grad()
                     lr_scheduler.step()
-            elif args.grad_mode == "balance":
-                accelerator.backward(loss_mm)
-                snap = grad.snapshot(train_params)
-                accelerator.backward(loss_um)
-                n_mm, n_um, cos = grad.stats(train_params, snap)
-                grad.write_balanced(train_params, snap, grad_groups,
-                                    1.0 - gamma, gamma, args.grad_norm_eps)
-                step_log.update(g_norm_mm=n_mm, g_norm_um=n_um, g_cos=cos)
-                step_total = loss_mm.item() + loss_um.item()
-                if args.lmbda > 0:
-                    l_ret = compute_retain_kl(model, ref_model, ret_mm)
-                    u_ret = compute_retain_kl(model, ref_model, ret_um)
-                    ret = args.lmbda * (l_ret + u_ret)
-                    accelerator.backward(ret)
-                    step_log["l_ret_mm"] = l_ret.item()
-                    step_log["l_ret_um"] = u_ret.item()
-                    step_total += ret.item()
-                accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
-                optimizer.zero_grad()
-                lr_scheduler.step()
+                    val = float(loss.item())
+                    step_log[f"loss_{tag}"] = val
+                    step_total += val
+                gamma = 0.0
+                gap = 0.0
+                step_log["gamma"] = 0.0
             else:
-                base_lr = optimizer.param_groups[0]["lr"]
-                step_total = 0.0
-                if 1.0 - gamma > 0:
-                    grad.set_lr(optimizer, base_lr * (1.0 - gamma))
+                if objective.needs_alt:
+                    loss_mm, rl_mm, rw_mm = objective.fn(
+                        model, ref_model, mm["batch_l"], w_mm, args,
+                        retain=ret_mm, alt=mm.get("batch_alt"))
+                    loss_um, rl_um, rw_um = objective.fn(
+                        model, ref_model, um["batch_l"], w_um, args,
+                        retain=ret_um, alt=um.get("batch_alt"))
+                elif objective.needs_retain:
+                    loss_mm, rl_mm, rw_mm = objective.fn(
+                        model, ref_model, mm["batch_l"], w_mm, args, retain=ret_mm)
+                    loss_um, rl_um, rw_um = objective.fn(
+                        model, ref_model, um["batch_l"], w_um, args, retain=ret_um)
+                else:
+                    loss_mm, rl_mm, rw_mm = objective.fn(
+                        model, ref_model, mm["batch_l"], w_mm, args)
+                    loss_um, rl_um, rw_um = objective.fn(
+                        model, ref_model, um["batch_l"], w_um, args)
+
+                step_log = {"loss_mm": loss_mm.item(), "loss_um": loss_um.item()}
+                if controller.needs_margin:
+                    with torch.no_grad():
+                        m_mm = accelerator.reduce((rw_mm - rl_mm).mean(), reduction="mean")
+                        m_um = accelerator.reduce((rw_um - rl_um).mean(), reduction="mean")
+                        gap = float(m_mm - m_um)
+                    gamma, info = controller.update(gap)
+                    step_log.update(gamma=gamma, gap=gap, M_mm=float(m_mm), M_um=float(m_um), **info)
+                else:
+                    gamma = controller.static_value()
+                    gap = 0.0
+                    step_log["gamma"] = gamma
+
+                if args.grad_mode == "weighted_sum":
+                    loss_forget = 2.0 * ((1.0 - gamma) * loss_mm + gamma * loss_um)
+                    accelerator.backward(loss_forget / accum)
+                    step_total = loss_forget.item()
+                    if args.lmbda > 0:
+                        l_ret = compute_retain_kl(model, ref_model, ret_mm)
+                        u_ret = compute_retain_kl(model, ref_model, ret_um)
+                        ret = args.lmbda * (l_ret + u_ret)
+                        accelerator.backward(ret / accum)
+                        step_log["l_ret_mm"] = l_ret.item()
+                        step_log["l_ret_um"] = u_ret.item()
+                        step_total += ret.item()
+                    if (global_step + 1) % accum == 0:
+                        accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                        optimizer.step()
+                        updates += 1
+                        optimizer.zero_grad()
+                        lr_scheduler.step()
+                elif args.grad_mode == "balance":
                     accelerator.backward(loss_mm)
-                    step_log["g_norm_mm"] = grad.global_norm(train_params)
-                    accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                    optimizer.step()
-                    optimizer.zero_grad()
-                    step_total += loss_mm.item()
-                if gamma > 0:
-                    grad.set_lr(optimizer, base_lr * gamma)
+                    snap = grad.snapshot(train_params)
                     accelerator.backward(loss_um)
-                    step_log["g_norm_um"] = grad.global_norm(train_params)
+                    n_mm, n_um, cos = grad.stats(train_params, snap)
+                    grad.write_balanced(train_params, snap, grad_groups,
+                                        1.0 - gamma, gamma, args.grad_norm_eps)
+                    step_log.update(g_norm_mm=n_mm, g_norm_um=n_um, g_cos=cos)
+                    step_total = loss_mm.item() + loss_um.item()
+                    if args.lmbda > 0:
+                        l_ret = compute_retain_kl(model, ref_model, ret_mm)
+                        u_ret = compute_retain_kl(model, ref_model, ret_um)
+                        ret = args.lmbda * (l_ret + u_ret)
+                        accelerator.backward(ret)
+                        step_log["l_ret_mm"] = l_ret.item()
+                        step_log["l_ret_um"] = u_ret.item()
+                        step_total += ret.item()
                     accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
                     optimizer.step()
+                    updates += 1
                     optimizer.zero_grad()
-                    step_total += loss_um.item()
-                if args.lmbda > 0:
-                    grad.set_lr(optimizer, base_lr)
-                    l_ret = compute_retain_kl(model, ref_model, ret_mm)
-                    u_ret = compute_retain_kl(model, ref_model, ret_um)
-                    ret = args.lmbda * (l_ret + u_ret)
-                    accelerator.backward(ret)
-                    step_log["l_ret_mm"] = l_ret.item()
-                    step_log["l_ret_um"] = u_ret.item()
-                    accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                    optimizer.step()
-                    optimizer.zero_grad()
-                    step_total += ret.item()
-                lr_scheduler.step()
+                    lr_scheduler.step()
+                else:
+                    base_lr = optimizer.param_groups[0]["lr"]
+                    step_total = 0.0
+                    if 1.0 - gamma > 0:
+                        grad.set_lr(optimizer, base_lr * (1.0 - gamma))
+                        accelerator.backward(loss_mm)
+                        step_log["g_norm_mm"] = grad.global_norm(train_params)
+                        accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                        optimizer.step()
+                        updates += 1
+                        optimizer.zero_grad()
+                        step_total += loss_mm.item()
+                    if gamma > 0:
+                        grad.set_lr(optimizer, base_lr * gamma)
+                        accelerator.backward(loss_um)
+                        step_log["g_norm_um"] = grad.global_norm(train_params)
+                        accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                        optimizer.step()
+                        updates += 1
+                        optimizer.zero_grad()
+                        step_total += loss_um.item()
+                    if args.lmbda > 0:
+                        grad.set_lr(optimizer, base_lr)
+                        l_ret = compute_retain_kl(model, ref_model, ret_mm)
+                        u_ret = compute_retain_kl(model, ref_model, ret_um)
+                        ret = args.lmbda * (l_ret + u_ret)
+                        accelerator.backward(ret)
+                        step_log["l_ret_mm"] = l_ret.item()
+                        step_log["l_ret_um"] = u_ret.item()
+                        accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                        optimizer.step()
+                        updates += 1
+                        optimizer.zero_grad()
+                        step_total += ret.item()
+                    lr_scheduler.step()
 
             total_loss += step_total
             if writer is not None:
@@ -290,10 +345,12 @@ def main(args):
                 stop_training = True
                 break
 
-        avg_loss = total_loss / len(dl_forget)
+        avg_loss = total_loss / max(1, len(dl_forget) * steps_per_batch)
         if writer is not None:
             writer.add_scalar("Loss/epoch", avg_loss, epoch)
-        print(f"Epoch {epoch+1} - Avg Loss: {avg_loss:.4f}, gamma: {gamma:.4f}")
+        print(f"Epoch {epoch+1} - Avg Loss: {avg_loss:.4f}, gamma: {gamma:.4f}, "
+              f"lr: {optimizer.param_groups[0]['lr']:.3e}, "
+              f"updates: {updates}")
 
         accelerator.wait_for_everyone()
         if accelerator.is_main_process:
@@ -308,6 +365,7 @@ def main(args):
     if accum > 1 and global_step % accum != 0:
         accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
+        updates += 1
         optimizer.zero_grad()
         lr_scheduler.step()
 
@@ -406,6 +464,8 @@ def build_parser():
     parser.add_argument("--grad_norm_scope", choices=("layer", "global"), default="layer",
                         help="balance 模式的归一尺度：逐层 or 全局")
     parser.add_argument("--grad_norm_eps", type=float, default=1e-12)
+    parser.add_argument("--fp32_logp", action="store_true",
+                        help="loss 路径的 log_softmax 用 fp32（只影响数值，不省显存）")
     parser.add_argument("--seed", type=int, default=42, help="random seed (for multi-seed runs)")
     return parser
 
