@@ -351,6 +351,10 @@ def main(args):
         print(f"Epoch {epoch+1} - Avg Loss: {avg_loss:.4f}, gamma: {gamma:.4f}, "
               f"lr: {optimizer.param_groups[0]['lr']:.3e}, "
               f"updates: {updates}")
+        if torch.cuda.is_available():
+            # 累加器峰值（不是 nvidia-smi 采样），用于拆解显存构成
+            print(f"PEAK_ALLOC_GIB={torch.cuda.max_memory_allocated() / 2**30:.2f} "
+                  f"PEAK_RESERVED_GIB={torch.cuda.max_memory_reserved() / 2**30:.2f}")
 
         accelerator.wait_for_everyone()
         if accelerator.is_main_process:
