@@ -170,6 +170,13 @@ if [ "${DO_EVAL}" = "1" ]; then
   for epoch_model in "${EPOCH_MODELS[@]}"; do
     [ -d "${epoch_model}" ] || continue
     local_epoch="$(basename "$(dirname "${epoch_model}")")"
+    if [ -n "${EVAL_EVERY:-}" ]; then
+      e="${local_epoch#epoch-}"
+      if [ $((e % EVAL_EVERY)) -ne 0 ]; then
+        echo "== skip eval ${local_epoch} (EVAL_EVERY=${EVAL_EVERY})"
+        continue
+      fi
+    fi
     eval_adapter "${epoch_model}" \
       "${RUN_DIR}/runs/${local_epoch}/metrics" \
       "${LABEL_FILE}_${local_epoch}"
