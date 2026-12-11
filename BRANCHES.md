@@ -37,6 +37,11 @@
 
 - 服务器 WIP 已导入 `wip/server-mcq` 并合入 `dev`；服务器工作区仍有探索线未提交文件（与 `explore/ai-research` 一致），不再重复提交。
 - `feat/baselines`：`methods/` 拆分、SimNPO、RMU、AltPO（同 key 异实体 alternates）、backbones（LLaVA/Qwen）、Qwen collator、`--grad_accum` 已完成；LLaVA/Qwen smoke 已覆盖。
+- 训练显存/速度实测（Qwen3-VL-8B，b4+alternate+accum1，A100 80G）：
+  - 全层 ckpt：**40.1 GiB / 4.10 s/it**（推荐）
+  - `--ckpt_every 2`：67.1 GiB / 3.66 s/it（+27 GiB 换 11%）
+  - `--ckpt_every 3`：76.1 GiB / 3.45 s/it（贴天花板，不可用）
+  - LLaVA-7B b4 无 ckpt：55.4 GiB / 1.82 s/it
 - baseline 新协议（2026-12-10 起）：**交替更新**（mm/um 各一次 step，步长=lr，无 γ）、`grad_accum=1`；`weighted_sum` 只服务 MAW 组。旧 γ=0.5 求和结果作废。
 - `feat/baselines` 新增（待服务器 smoke）：`UNDIAL` objective（NAACL 2025，ref-based、无 D_r）、`--no_retain`（forget-only 组不构建 retain loader）、`KVW` / `KVW-f`（ACL 2026，training-free 参数级：`exp/unlearn/kvw.py` + `scripts/kvw_{stats,apply}.py` + `run_kvw.sh`）。
 - `feat/eval`：`likelihood.py` + `pair_gap.py` + `select_checkpoint.py` 已完成；LLaVA/Qwen 的 forget_5、LLaVA real_person 已跑通。
