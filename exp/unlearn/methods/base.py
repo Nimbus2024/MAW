@@ -11,6 +11,7 @@ The extra fields below are reserved for methods that need more than a loss
 (RMU needs hidden-state hooks; AltPO needs alternate answers). They are not
 wired into framework.py yet; add them there when implementing those methods.
 """
+import torch
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -33,3 +34,13 @@ class Objective:
 
 def _policy_logp(model, batch, normalize=True):
     return _sequence_logprob(forward(model, batch).logits, batch["labels"], normalize=normalize)
+
+
+def _ref_logp(ref, batch, normalize=True):
+    """冻结 ref 的前向：显式关梯度。
+
+    ref 参数 requires_grad=False、输入也不需要梯度，PyTorch 本来就不会建图；
+    但显式 no_grad 能省掉 autograd 的记录开销，也避免以后有人解开冻结时悄悄建图。
+    """
+    with torch.no_grad():
+        return _policy_logp(ref, batch, normalize=normalize)

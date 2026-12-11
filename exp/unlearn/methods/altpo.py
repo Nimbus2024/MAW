@@ -14,7 +14,7 @@ and a retain batch. Register it only after the data pipeline provides them.
 import torch
 import torch.nn.functional as F
 
-from .base import _policy_logp
+from .base import _policy_logp, _ref_logp
 
 
 def altpo_objective(model, ref, l, w, args, retain=None, alt=None):
@@ -25,9 +25,9 @@ def altpo_objective(model, ref, l, w, args, retain=None, alt=None):
 
 
 def altpo_loss(model, ref, forget_batch, alt_batches, retain_batch, args):
-    neg = _policy_logp(model, forget_batch) - _policy_logp(ref, forget_batch)
+    neg = _policy_logp(model, forget_batch) - _ref_logp(ref, forget_batch)
     pos = torch.stack([
-        _policy_logp(model, alt) - _policy_logp(ref, alt)
+        _policy_logp(model, alt) - _ref_logp(ref, alt)
         for alt in alt_batches
     ]).mean(dim=0)
     loss_dpo = -(2.0 / args.beta) * F.logsigmoid(args.beta * (pos - neg)).mean()

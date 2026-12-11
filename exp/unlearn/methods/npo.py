@@ -1,15 +1,15 @@
 """NPO: reference-relative negative preference optimization."""
 import torch.nn.functional as F
 
-from .base import _policy_logp
+from .base import _policy_logp, _ref_logp
 
 
 def npo(model, ref, l, w, args):
-    ratio = _policy_logp(model, l) - _policy_logp(ref, l)
+    ratio = _policy_logp(model, l) - _ref_logp(ref, l)
     loss = -(2.0 / args.beta) * F.logsigmoid(-args.beta * ratio - args.obj_gamma).mean()
     reward_l = ratio.detach()
     if w is not None:
-        ratio_w = _policy_logp(model, w) - _policy_logp(ref, w)
+        ratio_w = _policy_logp(model, w) - _ref_logp(ref, w)
         reward_w = ratio_w.detach()
     else:
         reward_w = None
