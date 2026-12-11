@@ -36,10 +36,29 @@ from .. import _paths
 from . import grad
 from ._common import load_model_and_processor, set_fp32_logprob, set_global_seed
 from .backbones import get_backbone
+from .backbones.base import first_attr
 from .controller import GammaController, DYNAMIC_MODES
 from .data import build_forget_loader, build_retain_loader
 from .objectives import OBJECTIVES, get_objective
 from .retain import compute_retain_kl
+
+
+def _set_ckpt_every(model, n):
+    """只对每 n 层的第 0 层做 gradient checkpointing；其余层保留激活换热算。"""
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    layers = first_attr(base, [
+        "model.language_model.layers", "language_model.layers",
+        "model.layers", "layers",
+    ])
+    if layers is None:
+        raise AttributeError("cannot locate decoder layers for --ckpt_every")
+    kept = 0
+    for i, layer in enumerate(layers):
+        if i % n != 0:
+            layer.gradient_checkpointing = False
+            kept += 1
+    print(f"ckpt_every={n}: checkpoint {len(layers) - kept}/{len(layers)} layers, "
+          f"{kept} layers keep activations")
 
 
 def _build_model(args, objective):
@@ -86,6 +105,8 @@ def _build_model(args, objective):
         model.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={"use_reentrant": False})
         model.enable_input_require_grads()
+        if args.ckpt_every > 1:
+            _set_ckpt_every(model, args.ckpt_every)
     model.print_trainable_parameters()
 
     if ref_model is not None:
@@ -468,6 +489,8 @@ def build_parser():
     parser.add_argument("--grad_norm_scope", choices=("layer", "global"), default="layer",
                         help="balance 模式的归一尺度：逐层 or 全局")
     parser.add_argument("--grad_norm_eps", type=float, default=1e-12)
+    parser.add_argument("--ckpt_every", type=int, default=1,
+                        help="gradient checkpointing 粒度：1=每层都做，n=每 n 层做一次（其余保留激活）")
     parser.add_argument("--fp32_logp", action="store_true",
                         help="loss 路径的 log_softmax 用 fp32（只影响数值，不省显存）")
     parser.add_argument("--seed", type=int, default=42, help="random seed (for multi-seed runs)")
