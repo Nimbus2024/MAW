@@ -1,6 +1,6 @@
 # 分支与代码组织
 
-> 更新：2026-12-07
+> 更新：2026-12-16
 
 ## 分支角色
 
@@ -10,6 +10,7 @@
 | `dev` | 集成分支 | 所有新功能先落这里；当前 = Qwen hard-neg 4 commits + eval full-data QA + Qwen MCQ pipeline |
 | `feat/baselines` | 新 baseline | NPO / SimNPO / RMU / AltPO + LLaVA/Qwen 双 backbone + 1 卡适配 |
 | `feat/eval` | 测量与选点 | 逐样本似然导出、保留下限 checkpoint 选择、D_f/D_r/D_i 统计 |
+| `cleanup/remove-retain-loss` | forget-only 清理 | 删除 retain KL / retain loader / RMU / AltPO / KVW 原版；`IdkDPO` 别名；未合并回 `dev` |
 | `feat/method` | 我们的方法 | 样本对内约束（从 `feat/baselines` 起） |
 | `explore/ai-research` | 探索线（不进主线） | `fc_probe` / `mediator_*` / `failure_analysis` / per-sample logging |
 | `wip/server-mcq` | 服务器 WIP | 从服务器导入的 Qwen MCQ / hard-neg 代码；已合入 `dev` |
@@ -32,6 +33,7 @@
 | `snapshot/20261207-rcm-b48f7fd` | `b48f7fd` | Qwen hard-neg 分支 tip |
 | `snapshot/20261207-auto-891cf4d` | `891cf4d` | eval full-data QA |
 | `legacy-pre-framework-refactor` | — | 统一框架重构前 |
+| `snapshot/20261216-forget-only-cleanup` | 见 tag | `cleanup/remove-retain-loss` 合并前的 HEAD（含 retain loss 清理 + 文档） |
 
 ## 待办
 
@@ -43,5 +45,6 @@
   - `--ckpt_every 3`：76.1 GiB / 3.45 s/it（贴天花板，不可用）
   - LLaVA-7B b4 无 ckpt：55.4 GiB / 1.82 s/it
 - baseline 新协议（2026-12-10 起）：**交替更新**（mm/um 各一次 step，步长=lr，无 γ）、`grad_accum=1`；`weighted_sum` 只服务 MAW 组。旧 γ=0.5 求和结果作废。
-- `feat/baselines` 新增（待服务器 smoke）：`UNDIAL` objective（NAACL 2025，ref-based、无 D_r）、`--no_retain`（forget-only 组不构建 retain loader）、`KVW` / `KVW-f`（ACL 2026，training-free 参数级：`exp/unlearn/kvw.py` + `scripts/kvw_{stats,apply}.py` + `run_kvw.sh`）。
+- `feat/baselines` 新增（待服务器 smoke）：`UNDIAL` objective（NAACL 2025，ref-based、无 D_r）、`KVW-f`（ACL 2026，training-free 参数级：`exp/unlearn/kvw.py` + `scripts/kvw_{stats,apply}.py` + `run_kvw.sh`）。
+- **forget-only 清理（2026-12-16，`cleanup/remove-retain-loss`）**：框架只读 `forget_{ratio}`，删除 retain KL（`retain.py`、`--lmbda`、`--no_retain`）和 `build_retain_loader`；删除 `RMU`/`AltPO`；KVW 原版 retain 统计入口移除，只留 `KVW-f`；新增 `IdkDPO` 别名（复用 `dpo`）。主表 baseline 定为 **GA / NPO / SimNPO / IdkDPO / UNDIAL / FLAT / SRU**（FLAT/SRU 待实现）；benchmark 定为 **CLEAR + UMU-bench**。
 - `feat/eval`：`likelihood.py` + `pair_gap.py` + `select_checkpoint.py` 已完成；LLaVA/Qwen 的 forget_5、LLaVA real_person 已跑通。
