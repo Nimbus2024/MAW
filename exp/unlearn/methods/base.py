@@ -10,6 +10,8 @@ controller to compute M = reward_w - reward_l.
 from dataclasses import dataclass
 from typing import Callable
 
+import torch
+
 from .._common import _sequence_logprob, forward
 
 
