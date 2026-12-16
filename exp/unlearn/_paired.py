@@ -99,7 +99,8 @@ def build_pairs(df: pd.DataFrame, sort_json_key=True):
 
 
 class PairedDataset(Dataset):
-    def __init__(self, pairs, dpo=False, idk_list=None, alt_pool=None, n_alt=0):
+    def __init__(self, pairs, dpo=False, idk_list=None, alt_pool=None, n_alt=0,
+                 anchor_map=None):
         if dpo and not idk_list:
             raise ValueError("dpo=True 需要 idk_list")
         self.pairs = pairs
@@ -107,6 +108,7 @@ class PairedDataset(Dataset):
         self.idk_list = idk_list
         self.alt_pool = alt_pool
         self.n_alt = n_alt
+        self.anchor_map = anchor_map
 
     def __len__(self):
         return len(self.pairs)
@@ -114,10 +116,16 @@ class PairedDataset(Dataset):
     def __getitem__(self, i):
         p = self.pairs[i]
         if not self.dpo:
-            return {
+            item = {
                 "mm": {"image": p["image"], "question": p["mm_q"], "answer": p["mm_a"]},
                 "um": {"question": p["um_q"], "answer": p["um_a"]},
             }
+            if self.anchor_map is not None:
+                anchors = self.anchor_map.get(str(p["id"]))
+                if not anchors:
+                    raise KeyError(f"no PAVA anchor for id={p['id']!r}")
+                item["mm"]["anchor"] = random.choice(anchors)
+            return item
         idk = random.choice(self.idk_list)
         item = {
             "mm": {"image": p["image"], "question": p["mm_q"],
@@ -194,6 +202,34 @@ def _plain_prompt(texts, images, processor, args, answers):
         "input_ids": b["input_ids"], "attention_mask": b["attention_mask"],
         "pixel_values": b["pixel_values"] if images else None,
         "labels": mask_prompt_labels(b, processor, answers),
+    }
+
+
+def collate_pava(batch, processor, args):
+    """PAVA: forget batch_l + visual-attribute anchor batch_w (mm only)."""
+    mm_l_text, um_l_text, mm_l_ans, um_l_ans = [], [], [], []
+    mm_imgs = []
+    anchor_text, anchor_ans = [], []
+    for b in batch:
+        m, u = b["mm"], b["um"]
+        mm_imgs.append(m["image"])
+        q = m["question"]
+        mm_l_text.append(f"USER: <image>\n{q}\nASSISTANT: {m['answer']}")
+        mm_l_ans.append(m["answer"])
+        uq = u["question"]
+        um_l_text.append(f"USER: {uq}\nASSISTANT: {u['answer']}")
+        um_l_ans.append(u["answer"])
+        a = m.get("anchor")
+        if a is None:
+            raise ValueError("PAVA batch missing mm anchor")
+        anchor_text.append(f"USER: <image>\n{a['question']}\nASSISTANT: {a['answer']}")
+        anchor_ans.append(a["answer"])
+    mm_l = _plain_prompt(mm_l_text, mm_imgs, processor, args, mm_l_ans)
+    um_l = _plain_prompt(um_l_text, None, processor, args, um_l_ans)
+    mm_w = _plain_prompt(anchor_text, mm_imgs, processor, args, anchor_ans)
+    return {
+        "mm": {"batch_l": mm_l, "batch_w": mm_w},
+        "um": {"batch_l": um_l, "batch_w": None},
     }
 
 

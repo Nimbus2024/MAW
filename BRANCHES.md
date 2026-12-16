@@ -46,5 +46,5 @@
   - LLaVA-7B b4 无 ckpt：55.4 GiB / 1.82 s/it
 - baseline 新协议（2026-12-10 起）：**交替更新**（mm/um 各一次 step，步长=lr，无 γ）、`grad_accum=1`；`weighted_sum` 只服务 MAW 组。旧 γ=0.5 求和结果作废。
 - `feat/baselines` 新增（待服务器 smoke）：`UNDIAL` objective（NAACL 2025，ref-based、无 D_r）、`KVW-f`（ACL 2026，training-free 参数级：`exp/unlearn/kvw.py` + `scripts/kvw_{stats,apply}.py` + `run_kvw.sh`）。
-- **forget-only 清理（2026-12-16，`cleanup/remove-retain-loss`）**：框架只读 `forget_{ratio}`，删除 retain KL（`retain.py`、`--lmbda`、`--no_retain`）和 `build_retain_loader`；删除 `RMU`/`AltPO`；KVW 原版 retain 统计入口移除，只留 `KVW-f`；新增 `IdkDPO` 别名（复用 `dpo`）。主表 baseline 定为 **GA / NPO / SimNPO / IdkDPO / UNDIAL / FLAT / SRU**（FLAT/SRU 待实现）；benchmark 定为 **CLEAR + UMU-bench**。
+- **forget-only 清理（2026-12-16，`cleanup/remove-retain-loss`）**：框架只读 `forget_{ratio}`，删除 retain KL（`retain.py`、`--lmbda`、`--no_retain`）和 `build_retain_loader`；删除 `RMU`/`AltPO`；KVW 原版 retain 统计入口移除，只留 `KVW-f`；新增 `IdkDPO` 别名（复用 `dpo`）。主表 baseline 定为 **GA / NPO / SimNPO / IdkDPO / UNDIAL / FLAT / PAVA**（FLAT/PAVA 待实现）；benchmark 定为 **CLEAR + UMU-bench**。SRU 因纯输出词表抑制、不改变知识表征而放弃；MANU 因打分依赖 retain set 而放弃；PAVA（EMNLP 2026 Findings）为 retain-free 定位-编辑范式：因果追踪选 early-mid decoder MLP 层、仅训这些层 LoRA、NPO + 用同一 forget 图像生成的 visual-attribute anchor。
 - `feat/eval`：`likelihood.py` + `pair_gap.py` + `select_checkpoint.py` 已完成；LLaVA/Qwen 的 forget_5、LLaVA real_person 已跑通。

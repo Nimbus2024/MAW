@@ -15,6 +15,8 @@
 #   ./scripts/run_unlearn.sh SimNPO --eval             # baseline SimNPO
 #   ./scripts/run_unlearn.sh UNDIAL --eval             # baseline UNDIAL (NAACL 2025)
 #   ./scripts/run_unlearn.sh IdkDPO --eval             # baseline IdkDPO (idk 模板 DPO)
+#   ./scripts/run_unlearn.sh FLAT --eval               # baseline FLAT (ICLR 2025)
+#   ./scripts/run_unlearn.sh PAVA --eval --pava_anchor_file <json>  # baseline PAVA (EMNLP 2026)
 #   ./scripts/run_unlearn.sh MAW/GA --eval             # MAW+GA (动态 γ)
 #   ./scripts/run_unlearn.sh MAW/NPO --eval --alpha 0.3 # 传框架超参
 #   MAW_NPROC=4 ./scripts/run_unlearn.sh MAW/DPO --eval
@@ -46,12 +48,12 @@ done
 
 # METHOD -> (GROUP, OBJECTIVE, GAMMA_MODE)
 case "${METHOD}" in
-  GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin)
+  GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin|FLAT|PAVA)
     GROUP="baseline"; OBJECTIVE="${METHOD}"; GAMMA_MODE="static" ;;
   MAW/GA|MAW/NPO|MAW/simPO|MAW/DPO|MAW/KLmin)
     GROUP="maw"; OBJECTIVE="${METHOD#MAW/}"; GAMMA_MODE="${MAW_GAMMA_MODE:-ema_level}" ;;
   *)
-    echo "不支持的方法: ${METHOD} (合法: GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin 或 MAW/<algo>)" >&2
+    echo "不支持的方法: ${METHOD} (合法: GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin|FLAT|PAVA 或 MAW/<algo>)" >&2
     exit 1 ;;
 esac
 LABEL="${METHOD}"

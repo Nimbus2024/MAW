@@ -20,6 +20,7 @@
 import argparse
 import json
 import os
+import re
 import time
 from datetime import datetime
 
@@ -60,6 +61,39 @@ def _set_ckpt_every(model, n):
           f"{kept} layers keep activations")
 
 
+# PAVA Appendix A.2: IE-top decoder MLP layers, K = L/4, layers 0/1 excluded.
+PAVA_DEFAULT_LAYERS = {
+    "llava": [7, 8, 9, 10, 13, 14, 15, 18],
+    "qwen3vl": [8, 12, 13, 15, 16, 18, 20, 21, 22],
+}
+
+
+def _parse_pava_layers(args):
+    raw = (getattr(args, "pava_layers", "") or "").strip()
+    if raw:
+        return sorted({int(x) for x in raw.split(",") if x.strip()})
+    return list(PAVA_DEFAULT_LAYERS[args.backbone])
+
+
+def _pava_lora_targets(model, backbone, args):
+    layers = set(_parse_pava_layers(args))
+    names = backbone.find_lora_targets(model)
+    pat = re.compile(r"\.layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)$")
+    selected = []
+    for name in names:
+        m = pat.search(name)
+        if m and int(m.group(1)) in layers:
+            selected.append(name)
+    if not selected:
+        sample = names[:5]
+        raise ValueError(
+            f"PAVA could not find MLP targets in layers {sorted(layers)}; "
+            f"sample module names: {sample}")
+    args.pava_layers = ",".join(str(x) for x in sorted(layers))
+    print(f"PAVA: LoRA only on MLP layers {sorted(layers)} ({len(selected)} modules)")
+    return sorted(selected)
+
+
 def _build_model(args, objective):
     set_global_seed(args.seed)
     need_ref = objective.needs_ref
@@ -77,13 +111,17 @@ def _build_model(args, objective):
     if ref_model is not None:
         ref_model.resize_token_embeddings(len(processor.tokenizer))
 
+    if args.objective == "PAVA":
+        lora_targets = _pava_lora_targets(model, backbone, args)
+    else:
+        lora_targets = backbone.find_lora_targets(model)
     lora_config = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
         lora_dropout=0.05,
         bias="none",
         task_type="CAUSAL_LM",
-        target_modules=backbone.find_lora_targets(model),
+        target_modules=lora_targets,
         init_lora_weights="gaussian",
     )
     args.lora_dropout = lora_config.lora_dropout
@@ -382,6 +420,15 @@ def build_parser():
                         help="UNDIAL logit demotion strength (paper: 2/4/8)")
     parser.add_argument("--undial_target", choices=("gold", "argmax"), default="gold",
                         help="demote the gold answer token or pi_ref's own top-1 token")
+    # FLAT / PAVA
+    parser.add_argument("--flat_divergence", choices=("kl", "tv", "js", "pearson"),
+                        default="kl", help="FLAT f-divergence variant (paper default: kl)")
+    parser.add_argument("--pava_lambda", type=float, default=3.0,
+                        help="PAVA visual-attribute anchor weight lambda (paper: 3)")
+    parser.add_argument("--pava_layers", type=str, default="",
+                        help="comma-separated decoder MLP layers to adapt; empty = paper defaults")
+    parser.add_argument("--pava_anchor_file", type=str, default="",
+                        help="PAVA anchor JSON; empty = <data_split_dir>/pava_anchors_forget_<ratio>.json")
     # controller
     parser.add_argument("--gamma_mode",
                         choices=("static", "ema_level"),

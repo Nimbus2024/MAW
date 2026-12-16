@@ -8,9 +8,11 @@ Adding a baseline:
 """
 from .base import Objective
 from .dpo import dpo
+from .flat import flat
 from .ga import ga
 from .klmin import klmin
 from .npo import npo
+from .pava import pava
 from .simnpo import simnpo
 from .simpo import simpo
 from .undial import undial
@@ -23,6 +25,8 @@ OBJECTIVES = {
     "simPO": Objective("simPO", needs_ref=False, needs_w=True, fn=simpo),
     "DPO": Objective("DPO", needs_ref=True, needs_w=True, fn=dpo),
     "IdkDPO": Objective("IdkDPO", needs_ref=True, needs_w=True, fn=dpo),
+    "FLAT": Objective("FLAT", needs_ref=False, needs_w=True, fn=flat),
+    "PAVA": Objective("PAVA", needs_ref=True, needs_w=True, fn=pava),
     "KLmin": Objective("KLmin", needs_ref=True, needs_w=False, fn=klmin),
 }
 

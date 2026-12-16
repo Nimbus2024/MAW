@@ -68,6 +68,25 @@ def qwen_collate_plain(batch, processor, args):
     return {"mm": collate(mm), "um": collate(um)}
 
 
+def qwen_collate_pava(batch, processor, args):
+    """PAVA: forget batch_l + visual-attribute anchor batch_w (mm only)."""
+    merge_size = _merge_size(processor)
+    collate = _collator(processor)
+    mm_l, um_l, mm_w = [], [], []
+    for b in batch:
+        m, u = b["mm"], b["um"]
+        mm_l.append(_one_sample(processor, m["question"], m["answer"], m["image"], merge_size))
+        um_l.append(_one_sample(processor, u["question"], u["answer"], None, merge_size))
+        a = m.get("anchor")
+        if a is None:
+            raise ValueError("PAVA batch missing mm anchor")
+        mm_w.append(_one_sample(processor, a["question"], a["answer"], m["image"], merge_size))
+    return {
+        "mm": {"batch_l": collate(mm_l), "batch_w": collate(mm_w)},
+        "um": {"batch_l": collate(um_l), "batch_w": None},
+    }
+
+
 def qwen_collate_altpo(batch, processor, args):
     """AltPO: forget batch + M alternate-answer batches (no idk branch)."""
     m_alt = int(getattr(args, "altpo_m", 3))
