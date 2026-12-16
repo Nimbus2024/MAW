@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""kvw_stats.py — collect KVW FFN coefficients on the forget set (and optionally retain).
+"""kvw_stats.py — collect KVW FFN coefficients on the forget set (retain-free).
 
-    python scripts/kvw_stats.py --vanilla_dir <origin> --retain \
-        --out results/ratio5/baseline/KVW/<ts>/config/kvw_stats.pt
+    python scripts/kvw_stats.py --vanilla_dir <origin> \
+        --out results/baseline/KVW-f/<ts>/config/kvw_stats.pt
 
-Writes `{"cf": {layer: tensor}, "cr": {layer: tensor} | None, "meta": {...}}`.
+Writes `{"cf": {layer: tensor}, "c_ctx": {layer: tensor}, "cr": None, "meta": {...}}`.
 `cf` is the per-neuron mean post-activation of `gate_proj` over answer tokens;
 `c_ctx` is the same statistic over context tokens of the same forget samples
-(question text, image tokens excluded) — the retain-free reference for KVW-f;
-`cr` is the same statistic on `retain_{100-ratio}` (only read when --retain).
+(question text, image tokens excluded) — the retain-free reference for KVW-f.
+No retain data is ever read.
 
 The statistics are accumulated in float32 on CPU, so memory stays at ~1 MB/layer.
 """
@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch
 
 from exp.unlearn._common import forward, load_model_and_processor
-from exp.unlearn.data import build_forget_loader, build_retain_loader
+from exp.unlearn.data import build_forget_loader
 from exp.unlearn.kvw import CoeffAccumulator
 
 
@@ -89,8 +89,6 @@ def build_parser():
     p.add_argument("--forget_split_ratio", type=int, default=5)
     p.add_argument("--batch_size", type=int, default=4)
     p.add_argument("--max_length", type=int, default=1024)
-    p.add_argument("--retain", action="store_true",
-                   help="also collect C_r on retain_{100-ratio} (original KVW)")
     p.add_argument("--max_batches", type=int, default=None)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", required=True)
@@ -101,8 +99,7 @@ def main():
     args = build_parser().parse_args()
     args.model_id = args.model_id or args.vanilla_dir
     args.processor_dir = args.processor_dir or args.vanilla_dir
-    args.objective = None  # data.py guards AltPO via getattr
-    args.altpo_m = 0
+    args.objective = None
 
     print(f"== KVW stats: {args.vanilla_dir} (backbone={args.backbone}) ==")
     model, _, processor = load_model_and_processor(args, load_ref=False)
@@ -111,21 +108,15 @@ def main():
     device = _device(model)
     print(f"device: {device}")
 
-    dl_forget, n_forget = build_forget_loader(args, processor)
+    dl_forget, _ = build_forget_loader(args, processor)
     cf, c_ctx, n_f_tok, n_f_ctx = _collect(
         model, dl_forget, device, args.max_batches, tag="forget")
-
-    cr, n_r_tok = None, 0
-    if args.retain:
-        dl_retain = build_retain_loader(args, processor, n_forget)
-        cr, _, n_r_tok, _ = _collect(
-            model, dl_retain, device, args.max_batches, tag="retain")
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     payload = {
         "cf": cf,
         "c_ctx": c_ctx,
-        "cr": cr,
+        "cr": None,
         "meta": {
             "model": args.vanilla_dir,
             "backbone": args.backbone,
@@ -133,7 +124,6 @@ def main():
             "data_split_dir": args.data_split_dir,
             "forget_answer_tokens": n_f_tok,
             "forget_context_tokens": n_f_ctx,
-            "retain_answer_tokens": n_r_tok,
             "layers": sorted(cf),
             "intermediate_dims": {int(i): int(v.numel()) for i, v in cf.items()},
             "batch_size": args.batch_size,
@@ -143,7 +133,7 @@ def main():
     torch.save(payload, args.out)
     with open(os.path.splitext(args.out)[0] + ".json", "w") as f:
         json.dump(payload["meta"], f, indent=2)
-    print(f"== saved {args.out} (layers={len(cf)}, retain={'yes' if cr else 'no'}) ==")
+    print(f"== saved {args.out} (layers={len(cf)}, forget-only) ==")
 
 
 if __name__ == "__main__":

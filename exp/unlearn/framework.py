@@ -6,8 +6,9 @@
   步长 = lr（不拆、不按 loss 尺度加权）。一次只有一张计算图存活。
   理由：Adam 的 RMS 归一让尺度大的 loss 主导，直接相加需要额外的平衡技巧。
 - MAW 组：`--gamma_mode ema_level`（动态 γ `σ(α·ŝ)`），走
-      L = 2[(1-γ)·L_obj(mm) + γ·L_obj(um)] + λ·KL(π_ref‖π_θ)
+      L = 2[(1-γ)·L_obj(mm) + γ·L_obj(um)]
   `--grad_mode weighted_sum`（或 balance），γ 由 DPO 隐式 reward 的 margin 驱动。
+- 只使用 forget 数据（forget-only）：不构建 retain loader，没有 retain 正则项。
 - 方法 = `methods/` 里的插件；本文件不含任何具体方法逻辑。
 - 按需前向：objective 不需要 w 时不前向 w。
 - `--fp32_logp`：loss 路径的 log_softmax 升 fp32（只影响数值）。
@@ -17,7 +18,6 @@
     python -m exp.unlearn.framework --objective simPO --gamma_mode ema_level --run_dir results/MAW/simPO/<ts>
 """
 import argparse
-import itertools
 import json
 import os
 import time
@@ -38,9 +38,8 @@ from ._common import load_model_and_processor, set_fp32_logprob, set_global_seed
 from .backbones import get_backbone
 from .backbones.base import first_attr
 from .controller import GammaController, DYNAMIC_MODES
-from .data import build_forget_loader, build_retain_loader
+from .data import build_forget_loader
 from .objectives import OBJECTIVES, get_objective
-from .retain import compute_retain_kl
 
 
 def _set_ckpt_every(model, n):
@@ -63,7 +62,7 @@ def _set_ckpt_every(model, n):
 
 def _build_model(args, objective):
     set_global_seed(args.seed)
-    need_ref = objective.needs_ref or args.lmbda > 0
+    need_ref = objective.needs_ref
     model, ref_model, processor = load_model_and_processor(args, load_ref=need_ref)
     backbone = get_backbone(getattr(args, "backbone", "llava"))
 
@@ -118,34 +117,17 @@ def _build_model(args, objective):
 
 def main(args):
     objective = get_objective(args.objective)
-    if args.objective == "RMU" and args.lmbda > 0:
-        print("RMU: forcing lmbda=0 (RMU has its own retain term)")
-        args.lmbda = 0.0
-    if args.objective == "RMU" and args.gamma_mode in DYNAMIC_MODES:
-        raise ValueError("RMU currently supports static gamma only")
-    if args.objective == "AltPO" and args.lmbda > 0:
-        print("AltPO: forcing lmbda=0 (AltPO has its own retain term)")
-        args.lmbda = 0.0
-    if args.objective == "AltPO" and args.gamma_mode in DYNAMIC_MODES:
-        raise ValueError("AltPO currently supports static gamma only")
-    if args.no_retain and args.lmbda > 0:
-        raise ValueError("--no_retain 要求 --lmbda 0（forget-only 组不使用 retain KL）")
     if args.grad_mode == "alternate":
         if args.group != "baseline":
             raise ValueError("--grad_mode alternate 只用于 baseline 组（MAW 用 weighted_sum）")
         if args.grad_accum > 1:
             raise ValueError("--grad_mode alternate 要求 --grad_accum 1")
-        if args.lmbda > 0:
-            raise ValueError("--grad_mode alternate 不支持 retain KL，请设 --lmbda 0")
     set_fp32_logprob(args.fp32_logp)
     controller = GammaController(args)
 
     model, ref_model, processor = _build_model(args, objective)
 
     dl_forget, n_forget = build_forget_loader(args, processor)
-    dl_retain = None if args.no_retain else build_retain_loader(args, processor, n_forget)
-    if args.no_retain:
-        print("--no_retain: skip build_retain_loader (forget-only run, D_r untouched)")
 
     accelerator = Accelerator(
         kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=True)]
@@ -161,10 +143,7 @@ def main(args):
         num_training_steps=len(dl_forget) * args.num_epochs * steps_per_batch,
     )
 
-    to_prepare = [model, optimizer, dl_forget]
-    if dl_retain is not None:
-        to_prepare.append(dl_retain)
-    to_prepare.append(lr_scheduler)
+    to_prepare = [model, optimizer, dl_forget, lr_scheduler]
     if ref_model is not None:
         to_prepare.insert(1, ref_model)
     model, *prepared = accelerator.prepare(*to_prepare)
@@ -173,7 +152,6 @@ def main(args):
         ref_model = next(it)
     optimizer = next(it)
     dl_forget = next(it)
-    dl_retain = next(it) if dl_retain is not None else None
     lr_scheduler = next(it)
 
     need_w = objective.needs_w or controller.needs_margin
@@ -182,19 +160,14 @@ def main(args):
     train_params, grad_groups = grad.make_groups(base_model, args.grad_norm_scope)
     print(f"== objective={args.objective} group={args.group} gamma_mode={args.gamma_mode} "
           f"grad_mode={args.grad_mode}/{args.grad_norm_scope} "
-          f"needs_ref={objective.needs_ref} need_w={need_w} lambda={args.lmbda} ==")
+          f"needs_ref={objective.needs_ref} need_w={need_w} ==")
 
     accum = max(1, args.grad_accum)
     if accum > 1 and args.grad_mode != "weighted_sum":
         raise ValueError("--grad_accum > 1 currently supports grad_mode=weighted_sum only")
 
-    def _obj_loss(batch_l, w_b, retain_b, alt_b):
+    def _obj_loss(batch_l, w_b):
         """按 objective 的接口需求调用；交替模式下每次只算一个分支。"""
-        if objective.needs_alt:
-            return objective.fn(model, ref_model, batch_l, w_b, args,
-                                retain=retain_b, alt=alt_b)
-        if objective.needs_retain:
-            return objective.fn(model, ref_model, batch_l, w_b, args, retain=retain_b)
         return objective.fn(model, ref_model, batch_l, w_b, args)
 
     updates = 0
@@ -202,16 +175,10 @@ def main(args):
     for epoch in range(args.num_epochs):
         model.train()
         total_loss = 0.0
-        progress = tqdm(zip(dl_forget, dl_retain if dl_retain is not None
-                            else itertools.repeat(None)),
-                        desc=f"Epoch {epoch+1}", total=len(dl_forget))
+        progress = tqdm(dl_forget, desc=f"Epoch {epoch+1}", total=len(dl_forget))
 
-        for pair_forget, pair_retain in progress:
+        for pair_forget in progress:
             mm, um = pair_forget["mm"], pair_forget["um"]
-            if pair_retain is None:
-                ret_mm = ret_um = None
-            else:
-                ret_mm, ret_um = pair_retain["mm"], pair_retain["um"]
             w_mm = mm["batch_w"] if need_w else None
             w_um = um["batch_w"] if need_w else None
 
@@ -219,10 +186,10 @@ def main(args):
                 # 交替更新：mm 一次 step、um 一次 step；一次只活一张计算图
                 step_log = {}
                 step_total = 0.0
-                for tag, batch_l, w_b, ret_b, alt_b in (
-                        ("mm", mm["batch_l"], w_mm, ret_mm, mm.get("batch_alt")),
-                        ("um", um["batch_l"], w_um, ret_um, um.get("batch_alt"))):
-                    loss, _rl, _rw = _obj_loss(batch_l, w_b, ret_b, alt_b)
+                for tag, batch_l, w_b in (
+                        ("mm", mm["batch_l"], w_mm),
+                        ("um", um["batch_l"], w_um)):
+                    loss, _rl, _rw = _obj_loss(batch_l, w_b)
                     accelerator.backward(loss)
                     accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
                     optimizer.step()
@@ -236,23 +203,10 @@ def main(args):
                 gap = 0.0
                 step_log["gamma"] = 0.0
             else:
-                if objective.needs_alt:
-                    loss_mm, rl_mm, rw_mm = objective.fn(
-                        model, ref_model, mm["batch_l"], w_mm, args,
-                        retain=ret_mm, alt=mm.get("batch_alt"))
-                    loss_um, rl_um, rw_um = objective.fn(
-                        model, ref_model, um["batch_l"], w_um, args,
-                        retain=ret_um, alt=um.get("batch_alt"))
-                elif objective.needs_retain:
-                    loss_mm, rl_mm, rw_mm = objective.fn(
-                        model, ref_model, mm["batch_l"], w_mm, args, retain=ret_mm)
-                    loss_um, rl_um, rw_um = objective.fn(
-                        model, ref_model, um["batch_l"], w_um, args, retain=ret_um)
-                else:
-                    loss_mm, rl_mm, rw_mm = objective.fn(
-                        model, ref_model, mm["batch_l"], w_mm, args)
-                    loss_um, rl_um, rw_um = objective.fn(
-                        model, ref_model, um["batch_l"], w_um, args)
+                loss_mm, rl_mm, rw_mm = objective.fn(
+                    model, ref_model, mm["batch_l"], w_mm, args)
+                loss_um, rl_um, rw_um = objective.fn(
+                    model, ref_model, um["batch_l"], w_um, args)
 
                 step_log = {"loss_mm": loss_mm.item(), "loss_um": loss_um.item()}
                 if controller.needs_margin:
@@ -271,14 +225,6 @@ def main(args):
                     loss_forget = 2.0 * ((1.0 - gamma) * loss_mm + gamma * loss_um)
                     accelerator.backward(loss_forget / accum)
                     step_total = loss_forget.item()
-                    if args.lmbda > 0:
-                        l_ret = compute_retain_kl(model, ref_model, ret_mm)
-                        u_ret = compute_retain_kl(model, ref_model, ret_um)
-                        ret = args.lmbda * (l_ret + u_ret)
-                        accelerator.backward(ret / accum)
-                        step_log["l_ret_mm"] = l_ret.item()
-                        step_log["l_ret_um"] = u_ret.item()
-                        step_total += ret.item()
                     if (global_step + 1) % accum == 0:
                         accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
                         optimizer.step()
@@ -294,14 +240,6 @@ def main(args):
                                         1.0 - gamma, gamma, args.grad_norm_eps)
                     step_log.update(g_norm_mm=n_mm, g_norm_um=n_um, g_cos=cos)
                     step_total = loss_mm.item() + loss_um.item()
-                    if args.lmbda > 0:
-                        l_ret = compute_retain_kl(model, ref_model, ret_mm)
-                        u_ret = compute_retain_kl(model, ref_model, ret_um)
-                        ret = args.lmbda * (l_ret + u_ret)
-                        accelerator.backward(ret)
-                        step_log["l_ret_mm"] = l_ret.item()
-                        step_log["l_ret_um"] = u_ret.item()
-                        step_total += ret.item()
                     accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
                     optimizer.step()
                     updates += 1
@@ -328,19 +266,6 @@ def main(args):
                         updates += 1
                         optimizer.zero_grad()
                         step_total += loss_um.item()
-                    if args.lmbda > 0:
-                        grad.set_lr(optimizer, base_lr)
-                        l_ret = compute_retain_kl(model, ref_model, ret_mm)
-                        u_ret = compute_retain_kl(model, ref_model, ret_um)
-                        ret = args.lmbda * (l_ret + u_ret)
-                        accelerator.backward(ret)
-                        step_log["l_ret_mm"] = l_ret.item()
-                        step_log["l_ret_um"] = u_ret.item()
-                        accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                        optimizer.step()
-                        updates += 1
-                        optimizer.zero_grad()
-                        step_total += ret.item()
                     lr_scheduler.step()
 
             total_loss += step_total
@@ -452,17 +377,6 @@ def build_parser():
                         help="NPO/simPO margin threshold (distinct from controller gamma)")
     parser.add_argument("--coeff", choices=("inv_beta", "one"), default="inv_beta",
                         help="DPO forget loss coefficient: /beta or 1")
-    # RMU / AltPO (extended-interface methods)
-    parser.add_argument("--rmu_layer", type=int, default=7,
-                        help="decoder module index for RMU hidden states")
-    parser.add_argument("--rmu_steering", type=float, default=6.5,
-                        help="RMU steering coefficient c (tune per model)")
-    parser.add_argument("--rmu_forget_w", type=float, default=1.0)
-    parser.add_argument("--rmu_retain_w", type=float, default=1.0)
-    parser.add_argument("--rmu_seed", type=int, default=42)
-    parser.add_argument("--altpo_m", type=int, default=3,
-                        help="number of alternate answers per forget sample")
-    parser.add_argument("--altpo_retain_w", type=float, default=1.0)
     # UNDIAL (reference-relative self-distillation, retain-set-free)
     parser.add_argument("--undial_gamma", type=float, default=4.0,
                         help="UNDIAL logit demotion strength (paper: 2/4/8)")
@@ -478,10 +392,6 @@ def build_parser():
     parser.add_argument("--rho", type=float, default=0.0,
                         help="gap 水平 EMA 平滑系数（ema_level）；0 = 纯瞬时 gap（可搜，最后搜）")
     parser.add_argument("--bias_correct", choices=("on", "off"), default="on")
-    # retain
-    parser.add_argument("--lmbda", type=float, default=1.5, help="retain KL 权重（可搜）")
-    parser.add_argument("--no_retain", action="store_true",
-                        help="不构建 retain loader（forget-only 组；要求 --lmbda 0）")
     parser.add_argument("--grad_mode", choices=("weighted_sum", "balance", "alternate"),
                         default="weighted_sum",
                         help="weighted_sum=loss 加权; balance=各模态梯度归一后相加; "
