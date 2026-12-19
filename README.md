@@ -1,4 +1,4 @@
-# MAW — LLM / MLLM Unlearning 实验代码
+# MAPO — LLM / MLLM Unlearning 实验代码
 
 多模态大模型遗忘（unlearning）研究实验程序：微调、遗忘方法、重训练与评估。
 
@@ -37,7 +37,7 @@ L = 2[(1-γ)·L_obj(mm) + γ·L_obj(um)] + λ·KL(π_ref‖π_θ)
 ```
 
 - **baseline 组**：静态 γ（默认 0.5，可搜）→ `results/baseline/<algo>/`
-- **MAW 组**：动态 γ 控制器 → `results/MAW/<algo>/`
+- **MAPO 组**：动态 γ 控制器 → `results/MAPO/<algo>/`
 - 目标（`--objective`）：`GA` / `NPO` / `simPO` / `DPO`（`KLmin` 定义待定，调用即报错）
 - γ 信号 `M = r_w − r_l`（idk 拒绝 vs 原答案的长度归一 reward，`gap = M_mm − M_um`）；
   **静态 γ 不需要 margin**，框架据此跳过多余的 `w` 分支前向（按需计算）
@@ -80,15 +80,15 @@ cd code
 
 ```bash
 ./scripts/run_unlearn.sh GA --eval                 # baseline GA（静态 γ=0.5）
-./scripts/run_unlearn.sh MAW/GA --eval             # MAW+GA（动态 γ）
-./scripts/run_unlearn.sh MAW/NPO --eval --alpha 0.3 --lmbda 1.5
+./scripts/run_unlearn.sh MAPO/GA --eval             # MAPO+GA（动态 γ）
+./scripts/run_unlearn.sh MAPO/NPO --eval --alpha 0.3 --lmbda 1.5
 ./scripts/run_unlearn.sh simPO --gamma 0.3 --eval  # 静态 γ 可搜
 ./scripts/run_retrain.sh --data_dir ...            # retrain 基线
 ./scripts/run_eval.sh origin --pretrain --model_id <本地模型目录>   # 评估独立模型
 ```
 
 产物规范：baseline `results/ratio<N>/baseline/<algo>/<timestamp>/`，
-MAW `results/ratio<N>/MAW/<algo>/<timestamp>/`；
+MAPO `results/ratio<N>/MAPO/<algo>/<timestamp>/`；
 内含 `logs/{stdout.log,tensorboard/}`、`config/args.json`（含 `group/objective/gamma_mode`）、
 `model/`（最终）、`runs/<epoch>/{model,metrics}`（逐 epoch）。
 

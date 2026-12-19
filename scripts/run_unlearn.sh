@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # 遗忘(unlearn)实验启动器 — 统一框架入口。
 #
-# 布局: <RESULTS_ROOT>/{baseline/<algo>|<algo under MAW>}/<timestamp>/
+# 布局: <RESULTS_ROOT>/{baseline/<algo>|<algo under MAPO>}/<timestamp>/
 #         logs/{stdout.log,tensorboard/}, config/args.json,
 #         runs/<epoch>/{model,metrics}, model/ (最终)
 #
 # 两组（统一框架 L = 2[(1-γ)L_obj(mm)+γL_obj(um)]，无 retain 项，只用 forget 数据）:
 #   baseline : 静态 γ   ->  results/baseline/<GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|KLmin>/<ts>
-#   MAW      : 动态 γ   ->  results/MAW/<GA|NPO|SimNPO|simPO|DPO|KLmin>/<ts>
+#   MAPO      : 动态 γ   ->  results/MAPO/<GA|NPO|SimNPO|simPO|DPO|KLmin>/<ts>
 #
 # 用法(在 code/ 内、已激活实验 conda 环境, 建议 tmux 运行):
 #   ./scripts/run_unlearn.sh GA --eval                 # baseline GA (静态 γ=0.5)
@@ -17,9 +17,9 @@
 #   ./scripts/run_unlearn.sh IdkDPO --eval             # baseline IdkDPO (idk 模板 DPO)
 #   ./scripts/run_unlearn.sh FLAT --eval               # baseline FLAT (ICLR 2025)
 #   ./scripts/run_unlearn.sh PAVA --eval --pava_anchor_file <json>  # baseline PAVA (EMNLP 2026)
-#   ./scripts/run_unlearn.sh MAW/GA --eval             # MAW+GA (动态 γ)
-#   ./scripts/run_unlearn.sh MAW/NPO --eval --alpha 0.3 # 传框架超参
-#   MAW_NPROC=4 ./scripts/run_unlearn.sh MAW/DPO --eval
+#   ./scripts/run_unlearn.sh MAPO/GA --eval             # MAPO+GA (动态 γ)
+#   ./scripts/run_unlearn.sh MAPO/NPO --eval --alpha 0.3 # 传框架超参
+#   MAPO_NPROC=4 ./scripts/run_unlearn.sh MAPO/DPO --eval
 #   RESULTS_ROOT=... DATA_SPLIT_DIR=... ./scripts/run_unlearn.sh GA --eval
 #   BACKBONE=qwen3vl VANILLA_DIR=<qwen base> ORIGIN_DIR=<merged origin> ...
 set -euo pipefail
@@ -32,7 +32,7 @@ if [[ "${PYTHON}" == */* ]]; then
 fi
 METHOD="${1:-}"
 [ -n "${METHOD}" ] || {
-  echo "用法: $0 <GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin|MAW/GA|MAW/NPO|MAW/simPO|MAW/DPO|MAW/KLmin> [--eval] [framework args...]" >&2
+  echo "用法: $0 <GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin|MAPO/GA|MAPO/NPO|MAPO/simPO|MAPO/DPO|MAPO/KLmin> [--eval] [framework args...]" >&2
   exit 1
 }
 shift
@@ -50,20 +50,20 @@ done
 case "${METHOD}" in
   GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin|FLAT|PAVA)
     GROUP="baseline"; OBJECTIVE="${METHOD}"; GAMMA_MODE="static" ;;
-  MAW/GA|MAW/NPO|MAW/simPO|MAW/DPO|MAW/KLmin)
-    GROUP="maw"; OBJECTIVE="${METHOD#MAW/}"; GAMMA_MODE="${MAW_GAMMA_MODE:-ema_level}" ;;
+  MAPO/GA|MAPO/NPO|MAPO/simPO|MAPO/DPO|MAPO/KLmin)
+    GROUP="mapo"; OBJECTIVE="${METHOD#MAPO/}"; GAMMA_MODE="${MAPO_GAMMA_MODE:-ema_level}" ;;
   *)
-    echo "不支持的方法: ${METHOD} (合法: GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin|FLAT|PAVA 或 MAW/<algo>)" >&2
+    echo "不支持的方法: ${METHOD} (合法: GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin|FLAT|PAVA 或 MAPO/<algo>)" >&2
     exit 1 ;;
 esac
 LABEL="${METHOD}"
 # 评估输出文件名不能用 '/'，统一换成 '-'
 LABEL_FILE="${METHOD//\//-}"
 
-# 每进程数: 默认单进程; 4 卡组用 UNLEARN_NPROC/MAW_NPROC 跑 DDP(大 GBS)
+# 每进程数: 默认单进程; 4 卡组用 UNLEARN_NPROC/MAPO_NPROC 跑 DDP(大 GBS)
 NPROC=1
-if [ "${GROUP}" = "maw" ]; then
-  [ "${MAW_SINGLE:-0}" = "1" ] && NPROC=1 || NPROC="${MAW_NPROC:-4}"
+if [ "${GROUP}" = "mapo" ]; then
+  [ "${MAPO_SINGLE:-0}" = "1" ] && NPROC=1 || NPROC="${MAPO_NPROC:-4}"
 else
   NPROC="${UNLEARN_NPROC:-1}"
 fi
@@ -90,7 +90,7 @@ TS="$(date +%Y%m%d_%H%M%S)${RUN_SUFFIX:-}"
 if [ "${GROUP}" = "baseline" ]; then
   RUN_DIR="${RESULTS_ROOT}/baseline/${OBJECTIVE}/${TS}"
 else
-  RUN_DIR="${RESULTS_ROOT}/MAW/${OBJECTIVE}/${TS}"
+  RUN_DIR="${RESULTS_ROOT}/MAPO/${OBJECTIVE}/${TS}"
 fi
 mkdir -p "${RUN_DIR}/logs/tensorboard" "${RUN_DIR}/config"
 exec > >(tee "${RUN_DIR}/logs/stdout.log") 2>&1
@@ -133,9 +133,9 @@ FW_ARGS=(--objective "${OBJECTIVE}" --group "${GROUP}" --gamma_mode "${GAMMA_MOD
 if [ "${GROUP}" = "baseline" ]; then
   FW_ARGS+=(--grad_mode alternate --grad_accum 1)
 fi
-# MAW 组默认控制器超参（命令行上的 --alpha/--rho 会覆盖这些默认值）
-if [ "${GROUP}" = "maw" ]; then
-  FW_ARGS+=(--alpha "${MAW_ALPHA:-0.3}" --rho "${MAW_RHO:-0}")
+# MAPO 组默认控制器超参（命令行上的 --alpha/--rho 会覆盖这些默认值）
+if [ "${GROUP}" = "mapo" ]; then
+  FW_ARGS+=(--alpha "${MAPO_ALPHA:-0.3}" --rho "${MAPO_RHO:-0}")
 fi
 (
   cd "${CODE_ROOT}"

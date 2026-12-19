@@ -5,7 +5,7 @@
       mm: 前向→反传→step；um: 前向→反传→step
   步长 = lr（不拆、不按 loss 尺度加权）。一次只有一张计算图存活。
   理由：Adam 的 RMS 归一让尺度大的 loss 主导，直接相加需要额外的平衡技巧。
-- MAW 组：`--gamma_mode ema_level`（动态 γ `σ(α·ŝ)`），走
+- MAPO 组：`--gamma_mode ema_level`（动态 γ `σ(α·ŝ)`），走
       L = 2[(1-γ)·L_obj(mm) + γ·L_obj(um)]
   `--grad_mode weighted_sum`（或 balance），γ 由 DPO 隐式 reward 的 margin 驱动。
 - 只使用 forget 数据（forget-only）：不构建 retain loader，没有 retain 正则项。
@@ -15,7 +15,7 @@
 
 用法：
     python -m exp.unlearn.framework --objective GA --gamma_mode static --run_dir results/baseline/GA/<ts>
-    python -m exp.unlearn.framework --objective simPO --gamma_mode ema_level --run_dir results/MAW/simPO/<ts>
+    python -m exp.unlearn.framework --objective simPO --gamma_mode ema_level --run_dir results/MAPO/simPO/<ts>
 """
 import argparse
 import json
@@ -157,7 +157,7 @@ def main(args):
     objective = get_objective(args.objective)
     if args.grad_mode == "alternate":
         if args.group != "baseline":
-            raise ValueError("--grad_mode alternate 只用于 baseline 组（MAW 用 weighted_sum）")
+            raise ValueError("--grad_mode alternate 只用于 baseline 组（MAPO 用 weighted_sum）")
         if args.grad_accum > 1:
             raise ValueError("--grad_mode alternate 要求 --grad_accum 1")
     set_fp32_logprob(args.fp32_logp)
@@ -386,7 +386,7 @@ def build_parser():
     parser = argparse.ArgumentParser(
         description="Unified LLM->MLLM unlearning framework (pluggable objectives)")
     parser.add_argument("--objective", choices=sorted(OBJECTIVES), required=True)
-    parser.add_argument("--group", choices=("baseline", "maw"), default="baseline")
+    parser.add_argument("--group", choices=("baseline", "mapo"), default="baseline")
     parser.add_argument("--model_id", type=str, default=_paths.VANILLA)
     parser.add_argument("--processor_dir", type=str, default=_paths.ORIGIN)
     parser.add_argument("--vanilla_dir", type=str, default=_paths.ORIGIN,
@@ -457,7 +457,7 @@ def build_parser():
 def _default_run_dir(args):
     if args.group == "baseline":
         return os.path.join("results", "baseline", args.objective)
-    return os.path.join("results", "MAW", args.objective)
+    return os.path.join("results", "MAPO", args.objective)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 """框架公共工具：模型/处理器加载、LoRA 目标、序列 log-prob、随机种子。
 
-这些助手原先散落在 `MAW.py` / `DPO.py` / `simPO.py` 等独立训练程序里；
+这些助手原先散落在 `MAPO.py` / `DPO.py` / `simPO.py` 等独立训练程序里；
 重构后由 `framework.py` 统一调用，语义保持一致。
 """
 import os
