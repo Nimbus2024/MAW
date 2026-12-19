@@ -9,8 +9,11 @@ def npo(model, ref, l, w, args):
     loss = -(2.0 / args.beta) * F.logsigmoid(-args.beta * ratio - args.obj_gamma).mean()
     reward_l = ratio.detach()
     if w is not None:
-        ratio_w = _policy_logp(model, w) - _ref_logp(ref, w)
-        reward_w = ratio_w.detach()
+        # w (idk branch) is only used as a detached reward for MAPO's margin;
+        # do not build an autograd graph for it.
+        with torch.no_grad():
+            ratio_w = _policy_logp(model, w) - _ref_logp(ref, w)
+            reward_w = ratio_w.detach()
     else:
         reward_w = None
     return loss, reward_l, reward_w

@@ -156,8 +156,8 @@ def _build_model(args, objective):
 def main(args):
     objective = get_objective(args.objective)
     if args.grad_mode == "alternate":
-        if args.group != "baseline":
-            raise ValueError("--grad_mode alternate 只用于 baseline 组（MAPO 用 weighted_sum）")
+        if args.group not in ("baseline", "mapo"):
+            raise ValueError("--grad_mode alternate 只用于 baseline/MAPO 组")
         if args.grad_accum > 1:
             raise ValueError("--grad_mode alternate 要求 --grad_accum 1")
     set_fp32_logprob(args.fp32_logp)
@@ -209,6 +209,7 @@ def main(args):
         return objective.fn(model, ref_model, batch_l, w_b, args)
 
     updates = 0
+    cur_gamma = 0.5
     stop_training = False
     for epoch in range(args.num_epochs):
         model.train()
@@ -221,25 +222,54 @@ def main(args):
             w_um = um["batch_w"] if need_w else None
 
             if alternate_mode:
-                # 交替更新：mm 一次 step、um 一次 step；一次只活一张计算图
+                # 交替更新：mm 一次 step、um 一次 step；一次只活一张计算图。
+                # MAPO（动态控制器）用 γ 分配两个独立 step 的步长：
+                #   lr_mm = 2*(1-γ)*lr, lr_um = 2*γ*lr  （γ=.5 时各为满 lr）
+                # gamma 在 batch 末端由本 batch 的 margin gap 更新，下一步生效。
                 step_log = {}
                 step_total = 0.0
+                dynamic_alt = controller.needs_margin and args.group == "mapo"
+                base_lr = optimizer.param_groups[0]["lr"] if dynamic_alt else None
+                if dynamic_alt:
+                    gamma = cur_gamma
+                    step_log["gamma"] = gamma
+                else:
+                    gamma = 0.0
+                rewards = {}
                 for tag, batch_l, w_b in (
                         ("mm", mm["batch_l"], w_mm),
                         ("um", um["batch_l"], w_um)):
-                    loss, _rl, _rw = _obj_loss(batch_l, w_b)
+                    if dynamic_alt:
+                        scale = 2.0 * ((1.0 - gamma) if tag == "mm" else gamma)
+                        grad.set_lr(optimizer, base_lr * scale)
+                    loss, rl, rw = _obj_loss(batch_l, w_b)
                     accelerator.backward(loss)
                     accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
                     optimizer.step()
                     updates += 1
                     optimizer.zero_grad()
-                    lr_scheduler.step()
+                    if not dynamic_alt:
+                        lr_scheduler.step()
+                    rewards[tag] = (rl, rw)
                     val = float(loss.item())
                     step_log[f"loss_{tag}"] = val
                     step_total += val
-                gamma = 0.0
-                gap = 0.0
-                step_log["gamma"] = 0.0
+                if dynamic_alt:
+                    lr_scheduler.step()
+                    lr_scheduler.step()
+                    with torch.no_grad():
+                        rl_mm, rw_mm = rewards["mm"]
+                        rl_um, rw_um = rewards["um"]
+                        m_mm = accelerator.reduce((rw_mm - rl_mm).mean(), reduction="mean")
+                        m_um = accelerator.reduce((rw_um - rl_um).mean(), reduction="mean")
+                        gap = float(m_mm - m_um)
+                    gamma_next, info = controller.update(gap)
+                    step_log.update(gap=gap, M_mm=float(m_mm), M_um=float(m_um),
+                                    gamma_next=gamma_next, **info)
+                    cur_gamma = gamma_next
+                else:
+                    gap = 0.0
+                    step_log["gamma"] = 0.0
             else:
                 loss_mm, rl_mm, rw_mm = objective.fn(
                     model, ref_model, mm["batch_l"], w_mm, args)
@@ -253,6 +283,7 @@ def main(args):
                         m_um = accelerator.reduce((rw_um - rl_um).mean(), reduction="mean")
                         gap = float(m_mm - m_um)
                     gamma, info = controller.update(gap)
+                    cur_gamma = gamma
                     step_log.update(gamma=gamma, gap=gap, M_mm=float(m_mm), M_um=float(m_um), **info)
                 else:
                     gamma = controller.static_value()
@@ -310,15 +341,18 @@ def main(args):
             if writer is not None:
                 writer.add_scalar("Loss/train", step_total, global_step)
                 writer.add_scalar("gamma", gamma, global_step)
+                if "gamma_next" in step_log:
+                    writer.add_scalar("gamma_next", step_log["gamma_next"], global_step)
                 writer.add_scalar("M/margin_gap", gap, global_step)
-                if controller.needs_margin:
-                    writer.add_scalar("M/multimodal_margin", float(m_mm), global_step)
-                    writer.add_scalar("M/unimodal_margin", float(m_um), global_step)
-                    writer.add_scalar("M/gap_ema", info["gap_ema"], global_step)
-                    writer.add_scalar("controller/s", info["s"], global_step)
-                    writer.add_scalar("controller/alpha_s", info["alpha_s"], global_step)
-                    writer.add_scalar("controller/level_ema", info["level_ema"], global_step)
-                    writer.add_scalar("controller/s_hat", info["s_hat"], global_step)
+                if "M_mm" in step_log:
+                    writer.add_scalar("M/multimodal_margin", step_log["M_mm"], global_step)
+                    writer.add_scalar("M/unimodal_margin", step_log["M_um"], global_step)
+                if controller.needs_margin and "gap_ema" in step_log:
+                    writer.add_scalar("M/gap_ema", step_log["gap_ema"], global_step)
+                    writer.add_scalar("controller/s", step_log["s"], global_step)
+                    writer.add_scalar("controller/alpha_s", step_log["alpha_s"], global_step)
+                    writer.add_scalar("controller/level_ema", step_log["level_ema"], global_step)
+                    writer.add_scalar("controller/s_hat", step_log["s_hat"], global_step)
                 for k in ("g_norm_mm", "g_norm_um", "g_cos"):
                     if k in step_log:
                         writer.add_scalar(f"grad/{k[2:]}", step_log[k], global_step)
