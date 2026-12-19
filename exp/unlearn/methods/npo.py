@@ -1,4 +1,5 @@
 """NPO: reference-relative negative preference optimization."""
+import torch
 import torch.nn.functional as F
 
 from .base import _policy_logp, _ref_logp

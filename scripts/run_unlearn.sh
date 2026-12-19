@@ -129,13 +129,13 @@ FW_ARGS=(--objective "${OBJECTIVE}" --group "${GROUP}" --gamma_mode "${GAMMA_MOD
          --backbone "${BACKBONE}"
          --run_dir "${RUN_DIR}" --vanilla_dir "${ORIGIN_DIR}"
          --processor_dir "${ORIGIN_DIR}" --data_split_dir "${DATA_SPLIT_DIR}")
-# baseline / MAPO 组都走交替更新、accum=1（MAPO 用 γ 分配两个独立 step 的步长）
+# baseline 组：交替更新、无 γ、accum=1（命令行参数仍可覆盖）
 if [ "${GROUP}" = "baseline" ]; then
   FW_ARGS+=(--grad_mode alternate --grad_accum 1)
 fi
-# MAPO 组默认控制器超参（命令行上的 --alpha/--rho 会覆盖这些默认值）
+# MAPO 组：weighted_sum（单图顺序反传），默认控制器超参
 if [ "${GROUP}" = "mapo" ]; then
-  FW_ARGS+=(--grad_mode alternate --grad_accum 1 --alpha "${MAPO_ALPHA:-0.3}" --rho "${MAPO_RHO:-0}")
+  FW_ARGS+=(--grad_mode weighted_sum --grad_accum 1 --alpha "${MAPO_ALPHA:-0.3}" --rho "${MAPO_RHO:-0}")
 fi
 (
   cd "${CODE_ROOT}"
