@@ -44,8 +44,9 @@
   - `--ckpt_every 2`：67.1 GiB / 3.66 s/it（+27 GiB 换 11%）
   - `--ckpt_every 3`：76.1 GiB / 3.45 s/it（贴天花板，不可用）
   - LLaVA-7B b4 无 ckpt：55.4 GiB / 1.82 s/it
-- baseline 新协议（2026-12-10 起）：**交替更新**（mm/um 各一次 step，步长=lr，无 γ）、`grad_accum=1`；`weighted_sum` 只服务 MAW 组。旧 γ=0.5 求和结果作废。
+- baseline 新协议（2026-12-10 起）：**交替更新**（mm/um 各一次 step，步长=lr，无 γ）、`grad_accum=1`；`weighted_sum` 只服务 MAPO 组。旧 γ=0.5 求和结果作废。
 - `feat/baselines` 新增（待服务器 smoke）：`UNDIAL` objective（NAACL 2025，ref-based、无 D_r）、`KVW-f`（ACL 2026，training-free 参数级：`exp/unlearn/kvw.py` + `scripts/kvw_{stats,apply}.py` + `run_kvw.sh`）。
 - **forget-only 清理（2026-12-16，`cleanup/remove-retain-loss`）**：框架只读 `forget_{ratio}`，删除 retain KL（`retain.py`、`--lmbda`、`--no_retain`）和 `build_retain_loader`；删除 `RMU`/`AltPO`；KVW 原版 retain 统计入口移除，只留 `KVW-f`；新增 `IdkDPO` 别名（复用 `dpo`）。主表 baseline 定为 **GA / NPO / SimNPO / IdkDPO / UNDIAL / FLAT / PAVA**；benchmark 定为 **CLEAR + UMU-bench**。SRU 因纯输出词表抑制、不改变知识表征而放弃；MANU 因打分依赖 retain set 而放弃；PAVA（EMNLP 2026 Findings）为 retain-free 定位-编辑范式：因果追踪选 early-mid decoder MLP 层、仅训这些层 LoRA、NPO + 用同一 forget 图像生成的 visual-attribute anchor。
+- **方法改名 MAW→MAPO（2026-12-19）**：偏好学习范式内命名，代码/脚本/结果路径改为 `MAPO/<algo>`，配置字段 group=`mapo`，控制器超参环境变量为 `MAPO_ALPHA/MAPO_RHO/MAPO_NPROC/MAPO_SINGLE`；历史 MAW 结果保留在旧目录。
 - **FLAT / PAVA 实现（2026-12-17）**：`methods/flat.py`（KL/TV/JS/Pearson，默认 KL）与 `methods/pava.py`（NPO + λ·VAA，λ=3；选层 LoRA 默认 LLaVA `[7,8,9,10,13,14,15,18]`、Qwen3-VL `[8,12,13,15,16,18,20,21,22]`）；`scripts/pava_make_anchors.py` 生成锚。服务器 smoke 通过（LLaVA FLAT 4 updates / PAVA 4 updates；Qwen FLAT 2 updates / PAVA 2 updates；结果在 `/unlearn/Unlearn/test/smoke_flat_pava/`）。
 - `feat/eval`：`likelihood.py` + `pair_gap.py` + `select_checkpoint.py` 已完成；LLaVA/Qwen 的 forget_5、LLaVA real_person 已跑通。
