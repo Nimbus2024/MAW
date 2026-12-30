@@ -21,6 +21,9 @@ class Objective:
     needs_ref: bool
     needs_w: bool
     fn: Callable
+    needs_retain: bool = False
+    joint: bool = False
+    parts_fn: Callable | None = None
 
 
 def _policy_logp(model, batch, normalize=True):

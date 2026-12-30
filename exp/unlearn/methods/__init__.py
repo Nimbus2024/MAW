@@ -5,10 +5,12 @@ single place where they are declared. See registry.py for the checklist.
 """
 from .base import Objective
 from .registry import OBJECTIVES, get_objective
+from .mapo import mapo
+from .ours import ours
 from .simnpo import simnpo
 from .undial import undial
 
 __all__ = [
     "Objective", "OBJECTIVES", "get_objective",
-    "simnpo", "undial",
+    "ours", "mapo", "simnpo", "undial",
 ]

@@ -8,7 +8,8 @@
 - MAPO 组：`--gamma_mode ema_level`（动态 γ `σ(α·ŝ)`），走
       L = 2[(1-γ)·L_obj(mm) + γ·L_obj(um)]
   `--grad_mode weighted_sum`（或 balance），γ 由 DPO 隐式 reward 的 margin 驱动。
-- 只使用 forget 数据（forget-only）：不构建 retain loader，没有 retain 正则项。
+- 默认 forget-only：`--lmbda 0` 时不构建 retain loader；若 `--lmbda > 0`，
+  在 retain set 答案 token 上加入 forward KL(pi_ref||pi_theta) 正则项。
 - 方法 = `methods/` 里的插件；本文件不含任何具体方法逻辑。
 - 按需前向：objective 不需要 w 时不前向 w。
 - `--fp32_logp`：loss 路径的 log_softmax 升 fp32（只影响数值）。
@@ -18,7 +19,9 @@
     python -m exp.unlearn.framework --objective simPO --gamma_mode ema_level --run_dir results/MAPO/simPO/<ts>
 """
 import argparse
+import itertools
 import json
+import math
 import os
 import re
 import time
@@ -39,7 +42,8 @@ from ._common import load_model_and_processor, set_fp32_logprob, set_global_seed
 from .backbones import get_backbone
 from .backbones.base import first_attr
 from .controller import GammaController, DYNAMIC_MODES
-from .data import build_forget_loader
+from .data import build_forget_loader, build_retain_loader
+from .retain_kl import compute_retain_kl
 from .objectives import OBJECTIVES, get_objective
 
 
@@ -75,6 +79,39 @@ def _parse_pava_layers(args):
     return list(PAVA_DEFAULT_LAYERS[args.backbone])
 
 
+def _filter_lora_targets_by_layer(model, backbone, args):
+    """Restrict LoRA target modules to selected decoder layers and/or MLP projections."""
+    names = backbone.find_lora_targets(model)
+    selected = list(names)
+    found = set()
+    raw = (getattr(args, "lora_layers", "") or "").strip()
+    if raw:
+        layers = sorted({int(x.strip()) for x in raw.split(",") if x.strip()})
+        pat = re.compile(r"\.layers\.(\d+)\.")
+        selected = []
+        for name in names:
+            m = pat.search(name)
+            if m and int(m.group(1)) in layers:
+                selected.append(name)
+                found.add(int(m.group(1)))
+        if not selected:
+            raise ValueError(
+                f"LoRA layer filter {layers} matched no target modules; sample names: {names[:5]}")
+        missing = sorted(set(layers) - found)
+        if missing:
+            print(f"WARNING: no LoRA modules found in layers {missing}")
+    if getattr(args, "lora_mlp_only", False):
+        mlp_suffixes = (".gate_proj", ".up_proj", ".down_proj")
+        selected = [n for n in selected if n.endswith(mlp_suffixes)]
+        if not selected:
+            raise ValueError("LoRA MLP-only filter matched no target modules")
+    if raw or getattr(args, "lora_mlp_only", False):
+        where = f"layers {sorted(found)}" if raw else "all layers"
+        print(f"LoRA restricted to {where}, mlp_only={getattr(args, 'lora_mlp_only', False)}: "
+              f"{len(selected)}/{len(names)} modules")
+    return sorted(selected)
+
+
 def _pava_lora_targets(model, backbone, args):
     layers = set(_parse_pava_layers(args))
     names = backbone.find_lora_targets(model)
@@ -96,7 +133,7 @@ def _pava_lora_targets(model, backbone, args):
 
 def _build_model(args, objective):
     set_global_seed(args.seed)
-    need_ref = objective.needs_ref
+    need_ref = objective.needs_ref or getattr(args, "lmbda", 0.0) > 0
     model, ref_model, processor = load_model_and_processor(args, load_ref=need_ref)
     backbone = get_backbone(getattr(args, "backbone", "llava"))
 
@@ -110,11 +147,15 @@ def _build_model(args, objective):
     model.resize_token_embeddings(len(processor.tokenizer))
     if ref_model is not None:
         ref_model.resize_token_embeddings(len(processor.tokenizer))
+    # Used by on-policy generation / padding in joint objectives.
+    args.pad_token_id = int(processor.tokenizer.pad_token_id or 0)
+    eos_id = processor.tokenizer.eos_token_id
+    args.eos_token_id = int(eos_id) if eos_id is not None else None
 
     if args.objective == "PAVA":
         lora_targets = _pava_lora_targets(model, backbone, args)
     else:
-        lora_targets = backbone.find_lora_targets(model)
+        lora_targets = _filter_lora_targets_by_layer(model, backbone, args)
     lora_config = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
@@ -155,6 +196,13 @@ def _build_model(args, objective):
 
 def main(args):
     objective = get_objective(args.objective)
+    if getattr(objective, "joint", False):
+        if args.grad_mode != "weighted_sum":
+            raise ValueError(f"{objective.name} joint objective requires --grad_mode weighted_sum")
+        if args.grad_accum != 1:
+            raise ValueError(f"{objective.name} currently requires --grad_accum 1")
+        if getattr(args, "lmbda", 0.0) > 0:
+            raise ValueError(f"{objective.name} has its own retain term; set --lmbda 0")
     if args.grad_mode == "alternate":
         if args.group not in ("baseline", "mapo"):
             raise ValueError("--grad_mode alternate 只用于 baseline/MAPO 组")
@@ -166,6 +214,8 @@ def main(args):
     model, ref_model, processor = _build_model(args, objective)
 
     dl_forget, n_forget = build_forget_loader(args, processor)
+    dl_retain = (build_retain_loader(args, processor, n_forget)
+                 if objective.needs_retain or getattr(args, "lmbda", 0.0) > 0 else None)
 
     accelerator = Accelerator(
         kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=True)]
@@ -176,12 +226,56 @@ def main(args):
     optimizer = AdamW(model.parameters(), lr=args.lr)
     alternate_mode = args.grad_mode == "alternate"
     steps_per_batch = 2 if alternate_mode else 1
+    if args.max_steps is not None:
+        num_training_steps = int(args.max_steps) * steps_per_batch
+    else:
+        num_training_steps = len(dl_forget) * args.num_epochs * steps_per_batch
     lr_scheduler = get_scheduler(
-        name="linear", optimizer=optimizer, num_warmup_steps=0,
-        num_training_steps=len(dl_forget) * args.num_epochs * steps_per_batch,
+        name=getattr(args, "lr_schedule", "linear"),
+        optimizer=optimizer,
+        num_warmup_steps=int(getattr(args, "warmup_steps", 0)),
+        num_training_steps=num_training_steps,
     )
 
-    to_prepare = [model, optimizer, dl_forget, lr_scheduler]
+    start_epoch = 0
+    resume_updates = 0
+    if getattr(args, "resume_state", None):
+        state_path = args.resume_state
+        if os.path.isdir(state_path):
+            state_path = os.path.join(state_path, "trainer_state.pt")
+        state = torch.load(state_path, map_location="cpu")
+        if "optimizer" in state:
+            optimizer.load_state_dict(state["optimizer"])
+        else:
+            print("Resume state has no optimizer state; starting Adam moments fresh")
+        lr_scheduler.load_state_dict(state["scheduler"])
+        global_step = int(state.get("global_step", 0))
+        resume_updates = int(state.get("updates", 0))
+        start_epoch = int(state.get("epoch", 0))
+        if start_epoch >= args.num_epochs:
+            raise ValueError(
+                f"--resume_state epoch={start_epoch} >= --num_epochs={args.num_epochs}; "
+                "pass --num_epochs as the TOTAL target epochs")
+        # Re-align the current LR with the (possibly extended) linear schedule.
+        last_epoch = int(getattr(lr_scheduler, "last_epoch", 0))
+        warm = int(getattr(args, "warmup_steps", 0))
+        if warm > 0 and last_epoch < warm:
+            factor = float(last_epoch) / float(max(1, warm))
+        elif getattr(args, "lr_schedule", "linear") == "cosine":
+            prog = min(1.0, max(0.0, (last_epoch - warm) / float(max(1, num_training_steps - warm))))
+            factor = 0.5 * (1.0 + math.cos(math.pi * prog))
+        else:
+            factor = max(0.0, 1.0 - (last_epoch - warm) / float(max(1, num_training_steps - warm)))
+        for group in optimizer.param_groups:
+            group["lr"] = float(args.lr) * factor
+        print(f"Resumed trainer state from {state_path}: "
+              f"epoch={start_epoch} global_step={global_step} updates={resume_updates} "
+              f"last_lr_epoch={last_epoch} next_lr={float(args.lr) * factor:.3e}")
+
+    to_prepare = [model, optimizer, dl_forget]
+    if dl_retain is not None:
+        to_prepare.append(dl_retain)
+    to_prepare.append(lr_scheduler)
     if ref_model is not None:
         to_prepare.insert(1, ref_model)
     model, *prepared = accelerator.prepare(*to_prepare)
@@ -190,6 +284,7 @@ def main(args):
         ref_model = next(it)
     optimizer = next(it)
     dl_forget = next(it)
+    dl_retain = next(it) if dl_retain is not None else None
     lr_scheduler = next(it)
 
     need_w = objective.needs_w or controller.needs_margin
@@ -203,25 +298,57 @@ def main(args):
     accum = max(1, args.grad_accum)
     if accum > 1 and args.grad_mode != "weighted_sum":
         raise ValueError("--grad_accum > 1 currently supports grad_mode=weighted_sum only")
+    if getattr(args, "gd_balance", False):
+        if not (getattr(objective, "needs_retain", False)
+                and not getattr(objective, "joint", False)
+                and args.grad_mode == "alternate"):
+            raise ValueError("--gd_balance requires retain-aware alternate mode (GD)")
+        if args.group != "baseline":
+            raise ValueError("--gd_balance currently supports baseline group only")
+    if getattr(args, "gd_balance", False) and getattr(args, "lmbda", 0.0) > 0:
+        raise ValueError("--gd_balance and --lmbda cannot be combined")
 
-    def _obj_loss(batch_l, w_b):
+    def _obj_loss(batch_l, w_b, retain_b=None):
         """按 objective 的接口需求调用；交替模式下每次只算一个分支。"""
+        if getattr(objective, "needs_retain", False) and not getattr(objective, "joint", False):
+            out = objective.fn(model, ref_model, batch_l, w_b, args, retain=retain_b)
+            # retain-aware baselines (e.g. GD) return an aux dict as the 4th item.
+            return out if len(out) == 3 else (out[0], out[1], out[2])
         return objective.fn(model, ref_model, batch_l, w_b, args)
 
-    updates = 0
+    updates = resume_updates
     cur_gamma = 0.5
     stop_training = False
-    for epoch in range(args.num_epochs):
+    for epoch in range(start_epoch, args.num_epochs):
         model.train()
         total_loss = 0.0
-        progress = tqdm(dl_forget, desc=f"Epoch {epoch+1}", total=len(dl_forget))
+        if dl_retain is not None:
+            batch_iter = itertools.zip_longest(dl_forget, dl_retain)
+        else:
+            batch_iter = ((b, None) for b in dl_forget)
+        progress = tqdm(batch_iter, desc=f"Epoch {epoch+1}", total=len(dl_forget))
 
-        for pair_forget in progress:
+        for pair_forget, pair_retain in progress:
             mm, um = pair_forget["mm"], pair_forget["um"]
             w_mm = mm["batch_w"] if need_w else None
             w_um = um["batch_w"] if need_w else None
 
-            if alternate_mode:
+            if getattr(objective, "joint", False):
+                loss, aux = objective.fn(
+                    model, ref_model, mm, um, args, retain=pair_retain)
+                accelerator.backward(loss)
+                accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                optimizer.step()
+                updates += 1
+                optimizer.zero_grad()
+                lr_scheduler.step()
+                gamma = controller.static_value()
+                gap = 0.0
+                step_total = float(loss.item())
+                step_log = dict(aux)
+                step_log["loss"] = step_total
+                step_log["gamma"] = gamma
+            elif alternate_mode:
                 # 交替更新：mm 一次 step、um 一次 step；一次只活一张计算图。
                 # MAPO（动态控制器）用 γ 分配两个独立 step 的步长：
                 #   lr_mm = 2*(1-γ)*lr, lr_um = 2*γ*lr  （γ=.5 时各为满 lr）
@@ -242,16 +369,102 @@ def main(args):
                     if dynamic_alt:
                         scale = 2.0 * ((1.0 - gamma) if tag == "mm" else gamma)
                         grad.set_lr(optimizer, base_lr * scale)
-                    loss, rl, rw = _obj_loss(batch_l, w_b)
-                    accelerator.backward(loss)
-                    accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                    optimizer.step()
-                    updates += 1
-                    optimizer.zero_grad()
-                    if not dynamic_alt:
-                        lr_scheduler.step()
+                    retain_b = pair_retain[tag] if pair_retain is not None else None
+                    if getattr(args, "gd_balance", False):
+                        from .methods.gd import gd_parts
+                        parts = gd_parts(model, ref_model, batch_l, w_b, args, retain=retain_b)
+                        gd_gamma = float(getattr(args, "gd_gamma", 1.0))
+                        acc_grads = [None] * len(train_params)
+                        norm_info = {}
+                        part_vals = {}
+                        val = 0.0
+                        for pname, ploss in parts:
+                            optimizer.zero_grad(set_to_none=True)
+                            accelerator.backward(ploss)
+                            weight = 1.0 if pname == "forget" else gd_gamma
+                            n2 = 0.0
+                            g_list = []
+                            for i, p in enumerate(train_params):
+                                g = p.grad.detach().float() if p.grad is not None else None
+                                g_list.append(g)
+                                if g is not None:
+                                    n2 += float(g.pow(2).sum())
+                            norm = max(n2 ** 0.5, 1e-12)
+                            norm_info[pname] = norm
+                            for i, g in enumerate(g_list):
+                                if g is None:
+                                    continue
+                                if acc_grads[i] is None:
+                                    acc_grads[i] = weight * (g / norm)
+                                else:
+                                    acc_grads[i] = acc_grads[i] + weight * (g / norm)
+                            pv = float(ploss.detach().item())
+                            part_vals[pname] = pv
+                            val += weight * pv
+                        optimizer.zero_grad(set_to_none=True)
+                        for p, g in zip(train_params, acc_grads):
+                            if g is not None:
+                                p.grad = g.to(dtype=p.dtype)
+                        accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                        optimizer.step()
+                        updates += 1
+                        optimizer.zero_grad()
+                        if not dynamic_alt:
+                            lr_scheduler.step()
+                        rl, rw = None, None
+                        step_log[f"grad_norm_f_{tag}"] = norm_info.get("forget", 0.0)
+                        step_log[f"grad_norm_r_{tag}"] = norm_info.get("retain", 0.0)
+                        step_log[f"loss_forget_{tag}"] = part_vals.get("forget", 0.0)
+                        step_log[f"loss_retain_{tag}"] = part_vals.get("retain", 0.0)
+                    else:
+                        if getattr(objective, "parts_fn", None) is not None:
+                            # Sequential branch-wise backward: each yielded loss part
+                            # is backwards-ed and freed before the next forward, so
+                            # FLOPs are unchanged but peak graph memory is halved.
+                            gen = objective.parts_fn(model, ref_model, batch_l, w_b, args)
+                            rl, rw = None, None
+                            base_val = 0.0
+                            for ploss, prl, prw in gen:
+                                if prl is not None:
+                                    rl = prl
+                                if prw is not None:
+                                    rw = prw
+                                base_val += float(ploss.detach().item())
+                                accelerator.backward(ploss)
+                                del ploss
+                            if getattr(args, "lmbda", 0.0) > 0:
+                                kl = compute_retain_kl(model, ref_model, retain_b)
+                                kl_val = float(kl.detach().item())
+                                step_log[f"kl_{tag}"] = kl_val
+                                accelerator.backward(float(args.lmbda) * kl)
+                                del kl
+                                val = base_val + float(args.lmbda) * kl_val
+                            else:
+                                val = base_val
+                        else:
+                            loss, rl, rw = _obj_loss(batch_l, w_b, retain_b)
+                            if getattr(args, "lmbda", 0.0) > 0:
+                                # Backward the base loss first so its graph is freed before
+                                # the retain-KL forward; avoids holding two 7B graphs at once.
+                                base_val = float(loss.detach().item())
+                                accelerator.backward(loss)
+                                del loss
+                                kl = compute_retain_kl(model, ref_model, retain_b)
+                                kl_val = float(kl.detach().item())
+                                step_log[f"kl_{tag}"] = kl_val
+                                accelerator.backward(float(args.lmbda) * kl)
+                                del kl
+                                val = base_val + float(args.lmbda) * kl_val
+                            else:
+                                accelerator.backward(loss)
+                                val = float(loss.item())
+                        accelerator.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                        optimizer.step()
+                        updates += 1
+                        optimizer.zero_grad()
+                        if not dynamic_alt:
+                            lr_scheduler.step()
                     rewards[tag] = (rl, rw)
-                    val = float(loss.item())
                     step_log[f"loss_{tag}"] = val
                     step_total += val
                 if dynamic_alt:
@@ -278,6 +491,9 @@ def main(args):
                     # 同一时刻只有一张计算图存活。
                     loss_mm, rl_mm, rw_mm = objective.fn(
                         model, ref_model, mm["batch_l"], w_mm, args)
+                    if getattr(args, "lmbda", 0.0) > 0:
+                        loss_mm = loss_mm + float(args.lmbda) * compute_retain_kl(
+                            model, ref_model, pair_retain["mm"])
                     loss_mm_val = float(loss_mm.item())
                     accelerator.backward(loss_mm)
                     saved_mm_grad = {}
@@ -291,6 +507,9 @@ def main(args):
 
                     loss_um, rl_um, rw_um = objective.fn(
                         model, ref_model, um["batch_l"], w_um, args)
+                    if getattr(args, "lmbda", 0.0) > 0:
+                        loss_um = loss_um + float(args.lmbda) * compute_retain_kl(
+                            model, ref_model, pair_retain["um"])
                     loss_um_val = float(loss_um.item())
                     accelerator.backward(loss_um)
                     del loss_um
@@ -334,6 +553,11 @@ def main(args):
                         model, ref_model, mm["batch_l"], w_mm, args)
                     loss_um, rl_um, rw_um = objective.fn(
                         model, ref_model, um["batch_l"], w_um, args)
+                    if getattr(args, "lmbda", 0.0) > 0:
+                        kl_mm = compute_retain_kl(model, ref_model, pair_retain["mm"])
+                        kl_um = compute_retain_kl(model, ref_model, pair_retain["um"])
+                        loss_mm = loss_mm + float(args.lmbda) * kl_mm
+                        loss_um = loss_um + float(args.lmbda) * kl_um
 
                     step_log = {"loss_mm": loss_mm.item(), "loss_um": loss_um.item()}
                     if controller.needs_margin:
@@ -415,6 +639,19 @@ def main(args):
                 for k in ("g_norm_mm", "g_norm_um", "g_cos"):
                     if k in step_log:
                         writer.add_scalar(f"grad/{k[2:]}", step_log[k], global_step)
+                for k in ("kl_mm", "kl_um"):
+                    if k in step_log:
+                        writer.add_scalar(f"kl/{k[3:]}", step_log[k], global_step)
+                for k in ("loss_forget_mm", "loss_forget_um",
+                          "loss_retain_mm", "loss_retain_um",
+                          "grad_norm_f_mm", "grad_norm_f_um",
+                          "grad_norm_r_mm", "grad_norm_r_um"):
+                    if k in step_log:
+                        writer.add_scalar(f"gd/{k}", step_log[k], global_step)
+                if getattr(objective, "joint", False):
+                    for k, v in step_log.items():
+                        if isinstance(v, (int, float)):
+                            writer.add_scalar(f"metrics/{k}", v, global_step)
             global_step += 1
             progress.set_postfix({k: (f"{v:.4f}" if isinstance(v, float) else v)
                                   for k, v in step_log.items()})
@@ -438,7 +675,20 @@ def main(args):
             epoch_dir = os.path.join(args.epoch_dir, f"epoch-{epoch + 1}", "model")
             os.makedirs(epoch_dir, exist_ok=True)
             accelerator.unwrap_model(model).save_pretrained(epoch_dir)
-            print(f"Saved LoRA checkpoint: {epoch_dir}")
+            state_path = os.path.join(args.epoch_dir, f"epoch-{epoch + 1}", "trainer_state.pt")
+            # Keep the scheduler/step state lightweight by default; optimizer
+            # moments are large (100+ MB per checkpoint for LoRA Adam) and hit
+            # the persistent-disk quota over long runs.
+            state_payload = {
+                "epoch": epoch + 1,
+                "global_step": global_step,
+                "updates": updates,
+                "scheduler": lr_scheduler.state_dict(),
+            }
+            if getattr(args, "save_optimizer_state", False):
+                state_payload["optimizer"] = optimizer.state_dict()
+            torch.save(state_payload, state_path)
+            print(f"Saved LoRA checkpoint: {epoch_dir} (+ trainer_state.pt)")
         if stop_training:
             break
 
@@ -494,13 +744,26 @@ def build_parser():
     parser.add_argument("--grad_accum", type=int, default=1,
                         help="micro-batch accumulation; >1 currently supported for weighted_sum only")
     parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--lr_schedule", choices=("linear", "cosine"), default="linear",
+                        help="LR schedule; cosine matches the MAW/MAPO final setup")
+    parser.add_argument("--warmup_steps", type=int, default=0,
+                        help="linear warmup steps for lr_schedule")
     parser.add_argument("--num_epochs", type=int, default=5)
     parser.add_argument("--max_steps", type=int, default=None)
     parser.add_argument("--init_adapter", type=str, default=None,
                         help="从既有 LoRA checkpoint 分支继续训练（2B stage-wise 搜索用）")
+    parser.add_argument("--resume_state", type=str, default=None,
+                        help="续训时加载 trainer_state.pt（scheduler + global_step；"
+                             "若存在 optimizer 也会加载）；--num_epochs 表示总目标 epoch 数")
+    parser.add_argument("--save_optimizer_state", action="store_true",
+                        help="trainer_state.pt 中额外保存 optimizer 状态（文件很大，默认只存 scheduler/step）")
     parser.add_argument("--max_length", type=int, default=1024)
     parser.add_argument("--lora_r", type=int, default=8)
     parser.add_argument("--lora_alpha", type=int, default=16)
+    parser.add_argument("--lora_layers", type=str, default="",
+                        help="comma-separated decoder layer ids for LoRA targets; empty = all layers")
+    parser.add_argument("--lora_mlp_only", action="store_true",
+                        help="restrict LoRA targets to gate/up/down MLP projections")
     parser.add_argument("--gradient_checkpointing", action="store_true")
     # objective hyperparams
     parser.add_argument("--beta", type=float, default=0.4, help="DPO/NPO/simPO temperature")
@@ -522,6 +785,28 @@ def build_parser():
                         help="comma-separated decoder MLP layers to adapt; empty = paper defaults")
     parser.add_argument("--pava_anchor_file", type=str, default="",
                         help="PAVA anchor JSON; empty = <data_split_dir>/pava_anchors_forget_<ratio>.json")
+    # GD (GradDiff): forget gradient ascent + retain answer CE minimization
+    parser.add_argument("--gd_gamma", type=float, default=1.0,
+                        help="weight gamma on the retain CE term in GD")
+    parser.add_argument("--gd_balance", action="store_true",
+                        help="GD: normalize forget/retain gradients by their global norms before summing")
+    # Ours (Scheme B): group soft-min forget + on-policy retain SmoothL1
+    parser.add_argument("--softmin_tau", type=float, default=1.0,
+                        help="temperature tau > 0 for normalized soft-min over modality margins")
+    parser.add_argument("--softmin_single_sided", action="store_true",
+                        help="use z=-beta*logpi(y_k|x) instead of idk-minus-gold margin")
+    parser.add_argument("--softmin_coeff", choices=("one", "inv_beta"), default="one",
+                        help="forget-loss scale: exact -log sigmoid, or NPO-style 2/beta times it")
+    parser.add_argument("--lambda_r", type=float, default=0.0,
+                        help="weight lambda_r for on-policy retain reward SmoothL1")
+    parser.add_argument("--retain_eta", type=float, default=1.0,
+                        help="SmoothL1 threshold eta > 0 in reward space")
+    parser.add_argument("--retain_ce", type=float, default=0.0,
+                        help="optional lambda_ret for retain gold-answer CE (0=off)")
+    parser.add_argument("--retain_gen_max_new_tokens", type=int, default=32,
+                        help="max completion length when sampling y~pi_ref on retain prompts")
+    parser.add_argument("--retain_gen_temperature", type=float, default=1.0)
+    parser.add_argument("--retain_gen_top_p", type=float, default=1.0)
     # controller
     parser.add_argument("--gamma_mode",
                         choices=("static", "ema_level"),
@@ -532,6 +817,8 @@ def build_parser():
     parser.add_argument("--rho", type=float, default=0.0,
                         help="gap 水平 EMA 平滑系数（ema_level）；0 = 纯瞬时 gap（可搜，最后搜）")
     parser.add_argument("--bias_correct", choices=("on", "off"), default="on")
+    parser.add_argument("--lmbda", type=float, default=0.0,
+                        help="weight on retain-set answer-token forward KL(pi_ref||pi_theta) (0=off)")
     parser.add_argument("--grad_mode", choices=("weighted_sum", "balance", "alternate"),
                         default="weighted_sum",
                         help="weighted_sum=loss 加权; balance=各模态梯度归一后相加; "

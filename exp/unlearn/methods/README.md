@@ -34,3 +34,7 @@
    ```bash
    python -m exp.unlearn.framework --objective <name> --max_steps 2 ...
    ```
+
+## MAPO (final, formerly MAW)
+
+`methods/mapo.py`: IDK-gold margin `z_m = beta*(logp_idk - logp_gold)` per modality, per-modality BT loss `-log sigmoid(z_m - obj_gamma)`, combined by the MAPO dynamic-gamma controller (`--group mapo --gamma_mode ema_level`, recommended `--rho 0 --alpha 4`, `--beta 2 --obj_gamma 0 --lr 3.33e-6 --lr_schedule cosine --warmup_steps 45 --lmbda 0.01`).

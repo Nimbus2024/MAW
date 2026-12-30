@@ -58,3 +58,56 @@ def flat(model, ref, l, w, args):
     reward_l = logp_f.detach()
     reward_w = logp_e.detach()
     return loss, reward_l, reward_w
+
+
+def flat_parts(model, ref, l, w, args):
+    """Lazily yield the w-branch and l-branch loss terms for sequential backward.
+
+    FLAT's loss is additive between the two branches:
+      KL:      mean(-p_e) + mean(exp(p_f) - 1)
+      tv:      mean(-0.5*tanh(p_e)) + mean(0.5*tanh(p_f))
+      pearson: mean(-p_e) + mean(p_f^2/4 + p_f)
+      js:      mean(-g(p_e)) + mean(f*(g(p_f)))
+    The caller backwards the first yielded term and drops it before the
+    generator resumes and computes the second forward; FLOPs are unchanged
+    while only one 7B forward graph is alive at a time.
+    """
+    if w is None:
+        raise ValueError("FLAT objective requires the template/idk (w) branch")
+    div = getattr(args, "flat_divergence", "kl")
+    g = lambda v: torch.log(2.0 / (1.0 + torch.exp(-v)))
+
+    # --- w branch (template/idk) ---
+    p_e, logp_e = _mean_token_prob_logp(model, w)
+    if div == "kl":
+        loss_e = (-p_e).mean()
+    elif div == "tv":
+        loss_e = (-0.5 * torch.tanh(p_e)).mean()
+    elif div == "pearson":
+        loss_e = (-p_e).mean()
+    elif div == "js":
+        loss_e = (-g(p_e)).mean()
+    else:
+        raise ValueError(f"unknown FLAT divergence: {div}")
+    reward_w = logp_e.detach()
+    del p_e, logp_e
+    yield loss_e, None, reward_w
+    del loss_e
+
+    # --- l branch (forget answer) ---
+    p_f, logp_f = _mean_token_prob_logp(model, l)
+    if div == "kl":
+        loss_f = (torch.exp(p_f) - 1.0).mean()
+    elif div == "tv":
+        loss_f = (0.5 * torch.tanh(p_f)).mean()
+    elif div == "pearson":
+        loss_f = (p_f * p_f / 4.0 + p_f).mean()
+    elif div == "js":
+        gp = g(p_f)
+        fstar = -torch.log(torch.clamp(2.0 - torch.exp(gp), min=1e-6))
+        loss_f = fstar.mean()
+    else:
+        raise ValueError(f"unknown FLAT divergence: {div}")
+    reward_l = logp_f.detach()
+    del p_f, logp_f
+    yield loss_f, reward_l, None

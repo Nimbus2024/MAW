@@ -5,7 +5,8 @@
 #         logs/{stdout.log,tensorboard/}, config/args.json,
 #         runs/<epoch>/{model,metrics}, model/ (最终)
 #
-# 两组（统一框架 L = 2[(1-γ)L_obj(mm)+γL_obj(um)]，无 retain 项，只用 forget 数据）:
+# 两组（统一框架 L = 2[(1-γ)L_obj(mm)+γL_obj(um)]；默认无 retain 项，
+# 传 --lmbda 时加入 retain-set 答案 token forward KL 正则）:
 #   baseline : 静态 γ   ->  results/baseline/<GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|KLmin>/<ts>
 #   MAPO      : 动态 γ   ->  results/MAPO/<GA|NPO|SimNPO|simPO|DPO|KLmin>/<ts>
 #
@@ -17,6 +18,7 @@
 #   ./scripts/run_unlearn.sh IdkDPO --eval             # baseline IdkDPO (idk 模板 DPO)
 #   ./scripts/run_unlearn.sh FLAT --eval               # baseline FLAT (ICLR 2025)
 #   ./scripts/run_unlearn.sh PAVA --eval --pava_anchor_file <json>  # baseline PAVA (EMNLP 2026)
+#   ./scripts/run_unlearn.sh Ours --eval               # our method (group softmin + retain SmoothL1)
 #   ./scripts/run_unlearn.sh MAPO/GA --eval             # MAPO+GA (动态 γ)
 #   ./scripts/run_unlearn.sh MAPO/NPO --eval --alpha 0.3 # 传框架超参
 #   MAPO_NPROC=4 ./scripts/run_unlearn.sh MAPO/DPO --eval
@@ -32,7 +34,7 @@ if [[ "${PYTHON}" == */* ]]; then
 fi
 METHOD="${1:-}"
 [ -n "${METHOD}" ] || {
-  echo "用法: $0 <GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin|MAPO/GA|MAPO/NPO|MAPO/simPO|MAPO/DPO|MAPO/KLmin> [--eval] [framework args...]" >&2
+  echo "用法: $0 <GA|GD|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin|FLAT|PAVA|Ours|MAPO/GA|MAPO/NPO|MAPO/simPO|MAPO/DPO|MAPO/KLmin> [--eval] [framework args...]" >&2
   exit 1
 }
 shift
@@ -48,12 +50,12 @@ done
 
 # METHOD -> (GROUP, OBJECTIVE, GAMMA_MODE)
 case "${METHOD}" in
-  GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin|FLAT|PAVA)
+  GA|GD|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin|FLAT|PAVA|Ours)
     GROUP="baseline"; OBJECTIVE="${METHOD}"; GAMMA_MODE="static" ;;
   MAPO/GA|MAPO/NPO|MAPO/simPO|MAPO/DPO|MAPO/KLmin)
     GROUP="mapo"; OBJECTIVE="${METHOD#MAPO/}"; GAMMA_MODE="${MAPO_GAMMA_MODE:-ema_level}" ;;
   *)
-    echo "不支持的方法: ${METHOD} (合法: GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin|FLAT|PAVA 或 MAPO/<algo>)" >&2
+    echo "不支持的方法: ${METHOD} (合法: GA|NPO|SimNPO|UNDIAL|IdkDPO|simPO|DPO|KLmin|FLAT|PAVA|Ours 或 MAPO/<algo>)" >&2
     exit 1 ;;
 esac
 LABEL="${METHOD}"
@@ -88,7 +90,11 @@ ORIGIN_DIR="${ORIGIN_DIR:-${MODEL_DIR}/llava_smu_ft}"
 
 TS="$(date +%Y%m%d_%H%M%S)${RUN_SUFFIX:-}"
 if [ "${GROUP}" = "baseline" ]; then
-  RUN_DIR="${RESULTS_ROOT}/baseline/${OBJECTIVE}/${TS}"
+  if [ "${OBJECTIVE}" = "Ours" ]; then
+    RUN_DIR="${RESULTS_ROOT}/Ours/${TS}"
+  else
+    RUN_DIR="${RESULTS_ROOT}/baseline/${OBJECTIVE}/${TS}"
+  fi
 else
   RUN_DIR="${RESULTS_ROOT}/MAPO/${OBJECTIVE}/${TS}"
 fi
@@ -131,7 +137,11 @@ FW_ARGS=(--objective "${OBJECTIVE}" --group "${GROUP}" --gamma_mode "${GAMMA_MOD
          --processor_dir "${ORIGIN_DIR}" --data_split_dir "${DATA_SPLIT_DIR}")
 # baseline 组：交替更新、无 γ、accum=1（命令行参数仍可覆盖）
 if [ "${GROUP}" = "baseline" ]; then
-  FW_ARGS+=(--grad_mode alternate --grad_accum 1)
+  if [ "${OBJECTIVE}" = "Ours" ]; then
+    FW_ARGS+=(--grad_mode weighted_sum --grad_accum 1)
+  else
+    FW_ARGS+=(--grad_mode alternate --grad_accum 1)
+  fi
 fi
 # MAPO 组：weighted_sum（单图顺序反传），默认控制器超参
 if [ "${GROUP}" = "mapo" ]; then
